@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/TheSlopMachine/proxypool"
+	proxypool "github.com/TheSlopMachine/proxypool/v2"
 )
 
 type stubSource struct{ status int }

@@ -65,9 +65,9 @@ func (c *countingCache) Delete(url string)    { c.deletes++; c.memoryCache.Delet
 
 func TestIngestNewURLStaysOutOfCacheUntilCheck(t *testing.T) {
 	p, _ := NewPool(NewMemoryCache())
-	p.RegisterProxySource(stubPoolSource{urls: []string{"http://127.0.0.1:1"}, name: "feed"})
+	p.RegisterProxySource(stubPoolSource{urls: []string{"http://203.0.113.1:1"}, name: "feed"})
 	p.ingestOnce(time.Now().UTC())
-	if _, ok := p.cache.Get("http://127.0.0.1:1"); ok {
+	if _, ok := p.cache.Get("http://203.0.113.1:1"); ok {
 		t.Fatal("new candidate must not be stored before first check")
 	}
 	p.sched.mu.Lock()

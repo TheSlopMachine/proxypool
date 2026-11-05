@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/TheSlopMachine/proxypool"
+	proxypool "github.com/TheSlopMachine/proxypool/v2"
 )
 
 // ============================================================================

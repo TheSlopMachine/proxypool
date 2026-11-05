@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -27,7 +28,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/TheSlopMachine/proxypool"
+	proxypool "github.com/TheSlopMachine/proxypool/v2"
 )
 
 const (
@@ -235,7 +236,7 @@ func main() {
 	mux := http.NewServeMux()
 	withAuth := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if *tokenFlag != "" && r.Header.Get("Authorization") != "Bearer "+*tokenFlag {
+			if *tokenFlag != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+*tokenFlag)) != 1 {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -352,26 +353,9 @@ func main() {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
+	// Both branches of the old port handling were identical: port 0 picks an
+	// ephemeral port through the same Listen call.
 	addr := "127.0.0.1:" + *portFlag
-	if *portFlag == "0" {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "proxypoold listen: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("proxypoold listening on http://%s\n", ln.Addr().String())
-		_ = os.Stdout.Sync()
-		server := &http.Server{Handler: mux}
-		go func() {
-			sig := make(chan os.Signal, 1)
-			signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-			<-sig
-			cancel()
-			_ = server.Close()
-		}()
-		_ = server.Serve(ln)
-		return
-	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "proxypoold listen: %v\n", err)
@@ -379,7 +363,7 @@ func main() {
 	}
 	fmt.Printf("proxypoold listening on http://%s\n", ln.Addr().String())
 	_ = os.Stdout.Sync()
-	server := &http.Server{Handler: mux}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	go func() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -387,5 +371,8 @@ func main() {
 		cancel()
 		_ = server.Close()
 	}()
-	_ = server.Serve(ln)
+	if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
+		fmt.Fprintf(os.Stderr, "proxypoold serve: %v\n", err)
+		os.Exit(1)
+	}
 }

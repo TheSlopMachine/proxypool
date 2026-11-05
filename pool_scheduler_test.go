@@ -63,6 +63,7 @@ func TestRefreshChecksCandidateAndPersistsResult(t *testing.T) {
 	proxyURL, cleanup := startFakeHTTPProxy(t)
 	defer cleanup()
 	p, _ := NewPool(NewMemoryCache())
+	p.candidateAllowed = func(string) bool { return true }
 	p.SetTimeout(TimeoutConfig{Handshake: 100 * time.Millisecond, Probe: 100 * time.Millisecond})
 	p.SetLimits(1, 1, 1)
 	p.RegisterProxySource(tcpProxySource{url: proxyURL})

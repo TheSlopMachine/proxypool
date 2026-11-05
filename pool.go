@@ -29,6 +29,10 @@ type ProxyPool struct {
 	netHealth *netHealth
 	mode      atomic.Int32
 	starved   atomic.Bool
+	// candidateAllowed decides which feed hosts may enter the pool. Tests
+	// replace it to probe loopback fixtures; production keeps the public-only
+	// policy.
+	candidateAllowed func(host string) bool
 }
 
 type scheduler struct {
@@ -68,13 +72,14 @@ func NewPool(cache CacheSource) (*ProxyPool, error) {
 	}
 	cfg := DefaultConfig()
 	pool := &ProxyPool{
-		sources:   make([]ProxySource, 0),
-		timeouts:  DefaultTimeoutConfig(),
-		config:    cfg,
-		reporter:  &noopReporter{},
-		limiter:   newLimiter(cfg.InitialLimit),
-		index:     newAliveIndex(),
-		netHealth: newNetHealth(),
+		sources:          make([]ProxySource, 0),
+		timeouts:         DefaultTimeoutConfig(),
+		config:           cfg,
+		reporter:         &noopReporter{},
+		limiter:          newLimiter(cfg.InitialLimit),
+		candidateAllowed: isPublicCandidateHost,
+		index:            newAliveIndex(),
+		netHealth:        newNetHealth(),
 		sched: &scheduler{
 			queued:    make(map[string]struct{}),
 			hinted:    make(map[string][]queuedCandidate),
@@ -428,7 +433,13 @@ func (p *ProxyPool) runCheckHeld(ctx context.Context, task scheduledTask) {
 		p.unmarkInflight(task.url, task.lane)
 		return
 	}
-	updated, report, ok := p.performCheck(ctx, state, task.lane, task.forced)
+	updated, report, ok, panicked := p.performCheckGuarded(ctx, state, task.lane, task.forced)
+	if panicked {
+		// The task is dropped, not requeued: a deterministic panic would
+		// otherwise repeat on every retry.
+		p.unmarkInflight(task.url, task.lane)
+		return
+	}
 	if !ok {
 		p.requeueTask(task, time.Now().UTC().Add(30*time.Second))
 		return
@@ -444,7 +455,27 @@ func (p *ProxyPool) runCheckHeld(ctx context.Context, task scheduledTask) {
 	}
 	cache.Set(updated)
 	p.finishState(updated, cfg, task.lane)
-	reporter.ReportProxy(reportForState(report, updated))
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				p.reportPanic("report_proxy", recovered)
+			}
+		}()
+		reporter.ReportProxy(reportForState(report, updated))
+	}()
+}
+
+// performCheckGuarded runs performCheck and converts a panic into a reported
+// pool event plus panicked=true.
+func (p *ProxyPool) performCheckGuarded(ctx context.Context, state ProxyState, lane string, forced bool) (updated ProxyState, report ProxyReport, ok bool, panicked bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			p.reportPanic("check", recovered)
+			panicked = true
+		}
+	}()
+	updated, report, ok = p.performCheck(ctx, state, lane, forced)
+	return updated, report, ok, false
 }
 
 func (p *ProxyPool) checkOneForced(ctx context.Context, state ProxyState, lane string, forced bool) (ProxyState, ProxyReport, error) {
@@ -687,6 +718,13 @@ func dropUnchecked(cache CacheSource, now time.Time) {
 }
 
 func (p *ProxyPool) ingestOnce(now time.Time) {
+	// Sources are host callbacks (feed parsers, plugin bridges): a panic in
+	// one skips this ingest round instead of terminating the process.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			p.reportPanic("ingest", recovered)
+		}
+	}()
 	p.mu.RLock()
 	cache := p.cache
 	sources := append([]ProxySource(nil), p.sources...)
@@ -697,7 +735,7 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 		return
 	}
 
-	newCount, knownCount, total := 0, 0, 0
+	newCount, knownCount, rejectedCount, total := 0, 0, 0, 0
 	for _, src := range sources {
 		var items []TaggedURL
 		if tagged, ok := src.(TaggedSource); ok {
@@ -710,6 +748,10 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 		for _, item := range items {
 			ep, err := normalizeProxyURL(item.URL)
 			if err != nil {
+				continue
+			}
+			if !p.candidateAllowed(ep.Host) {
+				rejectedCount++
 				continue
 			}
 			total++
@@ -752,7 +794,14 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 	}
 
 	// GC is restricted to persisted banned proxies that stopped appearing in sources.
+	// Non-public hosts persisted before the ingest filter existed leave too.
 	for _, state := range cache.All() {
+		if endpoint, err := normalizeProxyURL(state.URL); err == nil && !p.candidateAllowed(endpoint.Host) {
+			cache.Delete(state.URL)
+			p.index.delete(state.URL)
+			rejectedCount++
+			continue
+		}
 		if state.IsDead && !state.LastSeenInSource.IsZero() && now.Sub(state.LastSeenInSource) > cfg.SourceGCAge {
 			cache.Delete(state.URL)
 			p.index.delete(state.URL)

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"math"
@@ -35,7 +37,7 @@ func verifyHandshake(ctx context.Context, proxyURL string, timeout time.Duration
 	// Exhaustive over the supported schemes (parseProxyURL rejects the rest,
 	// so default is unreachable defense).
 	case "http", "https":
-		return verifyHTTPHandshake(ctx, p.address(), timeout)
+		return verifyHTTPHandshake(ctx, p, timeout)
 	case "socks4", "socks5":
 		dial := p.dialSOCKS4
 		if p.scheme == "socks5" {
@@ -52,25 +54,41 @@ func verifyHandshake(ctx context.Context, proxyURL string, timeout time.Duration
 	}
 }
 
-// verifyHTTPHandshake performs a raw TCP HTTP CONNECT tunnel verification
-// under ctx + an absolute conn deadline covering dial, write, and reply read.
-func verifyHTTPHandshake(ctx context.Context, proxyAddr string, timeout time.Duration) error {
+// verifyHTTPHandshake performs an HTTP CONNECT tunnel verification under ctx
+// plus an absolute conn deadline covering dial, write, and reply read. It
+// speaks to the proxy exactly as TransportFor does: TLS for https proxies and
+// Proxy-Authorization when the URL carries userinfo, so both phases test the
+// same protocol.
+func verifyHTTPHandshake(ctx context.Context, proxy parsedProxy, timeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+	raw, err := dialer.DialContext(ctx, "tcp", proxy.address())
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	conn := raw
+	defer func() { conn.Close() }()
 
 	// A failed deadline silently removes hang protection: fail fast instead.
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return err
 	}
+	if proxy.scheme == "https" {
+		tlsConn := tls.Client(raw, &tls.Config{ServerName: proxy.host, MinVersion: tls.VersionTLS12})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return err
+		}
+		conn = tlsConn
+	}
 
-	req := "CONNECT " + handshakeTarget + " HTTP/1.1\r\nHost: " + handshakeTarget + "\r\nProxy-Connection: close\r\n\r\n"
+	req := "CONNECT " + handshakeTarget + " HTTP/1.1\r\nHost: " + handshakeTarget + "\r\n"
+	if proxy.hasAuth {
+		credentials := base64.StdEncoding.EncodeToString([]byte(proxy.username + ":" + proxy.password))
+		req += "Proxy-Authorization: Basic " + credentials + "\r\n"
+	}
+	req += "Proxy-Connection: close\r\n\r\n"
 	if _, err := io.WriteString(conn, req); err != nil {
 		return err
 	}

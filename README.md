@@ -10,7 +10,7 @@ A high-performance, modular Go proxy pool library designed for public and privat
 * **Auto-Discovery of Geolocation:** Discovers proxy exit countries on-the-fly using Cloudflare's trace diagnostic endpoint without external GeoIP databases.
 * **Continuous Time-Normalized Scoring ($\Delta t$):** Immunity against rapid refresh spam and long pauses; reputation scales strictly with elapsed observation time.
 * **Grace Buffering for Veteran Proxies:** A reputation credit system shields reliable servers from being exiled over transient network drops or short outages.
-* **Truncated Exponential Backoff with Jitter:** De-synchronizes dead "zombie" revival spikes and pushes offline servers into sleep intervals of up to 48 hours.
+* **Truncated Exponential Backoff with Jitter:** De-synchronizes dead "zombie" revival spikes and pushes offline servers into sleep intervals of up to `SoftBanMax` (default 6 hours).
 * **Pluggable Architecture:** Fully decoupled `ProxySource`, `CacheSource`, and structured `Reporter` contracts with four scheduler lanes.
 
 ---
@@ -18,7 +18,7 @@ A high-performance, modular Go proxy pool library designed for public and privat
 ## Installation
 
 ```bash
-go get github.com/TheSlopMachine/proxypool
+go get github.com/TheSlopMachine/proxypool/v2
 ```
 
 ---
@@ -32,7 +32,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/TheSlopMachine/proxypool"
+	"github.com/TheSlopMachine/proxypool/v2"
 )
 
 func main() {

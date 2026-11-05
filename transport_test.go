@@ -223,8 +223,10 @@ func TestVerifyHandshakeHTTP(t *testing.T) {
 	if err := verifyHandshake(context.Background(), "http://"+addr, testTimeout); err != nil {
 		t.Fatalf("granting HTTP proxy must pass: %v", err)
 	}
-	if err := verifyHandshake(context.Background(), "https://"+addr, testTimeout); err != nil {
-		t.Fatalf("granting HTTPS proxy must pass: %v", err)
+	// An https proxy speaks TLS first: a plaintext CONNECT endpoint must not
+	// pass as one, matching what TransportFor does with the same URL.
+	if err := verifyHandshake(context.Background(), "https://"+addr, testTimeout); err == nil {
+		t.Fatal("plaintext CONNECT endpoint must fail as an HTTPS proxy")
 	}
 
 	addr = startHTTPConnectServer(t, false)
