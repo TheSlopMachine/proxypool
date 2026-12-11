@@ -4,13 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
-	"encoding/base64"
 	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -56,74 +53,15 @@ func verifyHandshake(ctx context.Context, proxyURL string, timeout time.Duration
 
 // verifyHTTPHandshake performs an HTTP CONNECT tunnel verification under ctx
 // plus an absolute conn deadline covering dial, write, and reply read. It
-// speaks to the proxy exactly as TransportFor does: TLS for https proxies and
-// Proxy-Authorization when the URL carries userinfo, so both phases test the
-// same protocol.
+// speaks to the proxy via dialHTTPConnect, so probing and runtime tunneling
+// share the exact same protocol implementation.
 func verifyHTTPHandshake(ctx context.Context, proxy parsedProxy, timeout time.Duration) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	dialer := &net.Dialer{Timeout: timeout}
-	raw, err := dialer.DialContext(ctx, "tcp", proxy.address())
+	conn, err := proxy.dialHTTPConnect(ctx, handshakeTarget, timeout)
 	if err != nil {
 		return err
 	}
-	conn := raw
-	defer func() { conn.Close() }()
-
-	// A failed deadline silently removes hang protection: fail fast instead.
-	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
-		return err
-	}
-	if proxy.scheme == "https" {
-		tlsConn := tls.Client(raw, &tls.Config{ServerName: proxy.host, MinVersion: tls.VersionTLS12})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			return err
-		}
-		conn = tlsConn
-	}
-
-	req := "CONNECT " + handshakeTarget + " HTTP/1.1\r\nHost: " + handshakeTarget + "\r\n"
-	if proxy.hasAuth {
-		credentials := base64.StdEncoding.EncodeToString([]byte(proxy.username + ":" + proxy.password))
-		req += "Proxy-Authorization: Basic " + credentials + "\r\n"
-	}
-	req += "Proxy-Connection: close\r\n\r\n"
-	if _, err := io.WriteString(conn, req); err != nil {
-		return err
-	}
-
-	var buf [256]byte
-	total := 0
-	var readErr error
-	for total < len(buf) {
-		n, rErr := conn.Read(buf[total:])
-		if n > 0 {
-			total += n
-			if bytes.Contains(buf[:total], []byte("\n")) {
-				break
-			}
-		}
-		if rErr != nil {
-			readErr = rErr
-			break
-		}
-	}
-
-	if total > 0 && is2xxResponse(buf[:total]) {
-		return nil
-	}
-	if total > 0 {
-		return &checkError{
-			Phase:  "handshake",
-			Reason: FailRejected,
-			Err:    fmt.Errorf("%w: CONNECT reply %q", errProxyRejected, strings.TrimSpace(string(buf[:total]))),
-		}
-	}
-	if readErr != nil {
-		return readErr
-	}
-	return io.ErrUnexpectedEOF
+	conn.Close()
+	return nil
 }
 
 func is2xxResponse(b []byte) bool {

@@ -1,12 +1,17 @@
 package proxypool
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -55,16 +60,23 @@ func (p parsedProxy) address() string {
 // TCP then stalls forever — previously severing the host network (WireGuard
 // flap) was the only thing that unblocked parked workers.
 func TransportFor(proxyURL string, timeout time.Duration) (*http.Transport, error) {
+	return transportFor(proxyURL, timeout, true)
+}
+
+// transportForPooled builds a keep-alive-enabled HTTP transport for ProxyRouter.
+func transportForPooled(proxyURL string, timeout time.Duration) (*http.Transport, error) {
+	return transportFor(proxyURL, timeout, false)
+}
+
+func transportFor(proxyURL string, timeout time.Duration, disableKeepAlives bool) (*http.Transport, error) {
 	p, err := parseProxyURL(proxyURL)
 	if err != nil {
 		return nil, err
 	}
 	transport := &http.Transport{
-		// DisableKeepAlives forces a fresh socket per probe: no idle pool,
-		// so TIME_WAIT churn (not pool exhaustion) is the scaling limit.
-		DisableKeepAlives: true,
-		// All three bound a distinct stall phase; none may stay zero.
-		// TLSHandshakeTimeout was the 2.6h hang (default 0 = infinite).
+		DisableKeepAlives:     disableKeepAlives,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
 		ResponseHeaderTimeout: timeout,
 		TLSHandshakeTimeout:   timeout,
 		DialContext: (&net.Dialer{
@@ -87,6 +99,127 @@ func TransportFor(proxyURL string, timeout time.Duration) (*http.Transport, erro
 		return nil, fmt.Errorf("unsupported proxy URL %q", proxyURL)
 	}
 	return transport, nil
+}
+
+// DialThrough opens a TCP tunnel to targetAddr ("host:port") through proxyURL.
+// Supported schemes: http, https (CONNECT), socks4 (socks4a), and socks5.
+// Every handshake phase is bounded by timeout (and ctx deadline if sooner);
+// the connection deadline is cleared before returning.
+func DialThrough(ctx context.Context, proxyURL, targetAddr string, timeout time.Duration) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p, err := parseProxyURL(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := parseTarget(targetAddr); err != nil {
+		return nil, err
+	}
+	effective := effectiveTimeout(ctx, timeout)
+	switch p.scheme {
+	case "http", "https":
+		return p.dialHTTPConnect(ctx, targetAddr, effective)
+	case "socks5":
+		return p.dialSOCKS5(ctx, targetAddr, effective)
+	case "socks4":
+		return p.dialSOCKS4(ctx, targetAddr, effective)
+	default:
+		return nil, fmt.Errorf("unsupported proxy URL %q", proxyURL)
+	}
+}
+
+// dialHTTPConnect opens a CONNECT tunnel through an http or https proxy.
+func (p parsedProxy) dialHTTPConnect(ctx context.Context, targetAddr string, timeout time.Duration) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: timeout}
+	raw, err := dialer.DialContext(ctx, "tcp", p.address())
+	if err != nil {
+		return nil, err
+	}
+	conn := raw
+	fail := func(err error) (net.Conn, error) {
+		conn.Close()
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return fail(err)
+	}
+	if p.scheme == "https" {
+		tlsConn := tls.Client(raw, &tls.Config{ServerName: p.host, MinVersion: tls.VersionTLS12})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return fail(err)
+		}
+		conn = tlsConn
+	}
+
+	req := "CONNECT " + targetAddr + " HTTP/1.1\r\nHost: " + targetAddr + "\r\n"
+	if p.hasAuth {
+		credentials := base64.StdEncoding.EncodeToString([]byte(p.username + ":" + p.password))
+		req += "Proxy-Authorization: Basic " + credentials + "\r\n"
+	}
+	req += "Proxy-Connection: close\r\n\r\n"
+	if _, err := io.WriteString(conn, req); err != nil {
+		return fail(err)
+	}
+
+	reader := bufio.NewReaderSize(conn, 1024)
+	statusLine, err := reader.ReadString('\n')
+	if err != nil && len(statusLine) == 0 {
+		return fail(err)
+	}
+	if !is2xxResponse([]byte(statusLine)) {
+		trimmed := strings.TrimSpace(statusLine)
+		if trimmed == "" {
+			return fail(io.ErrUnexpectedEOF)
+		}
+		return fail(&checkError{
+			Phase:  "handshake",
+			Reason: FailRejected,
+			Err:    fmt.Errorf("%w: CONNECT reply %q", errProxyRejected, trimmed),
+		})
+	}
+	// Drain remaining response headers up to the blank line (bounded to 16 KiB).
+	const maxConnectHeaders = 16 << 10
+	readBytes := len(statusLine)
+	for {
+		line, readErr := reader.ReadString('\n')
+		readBytes += len(line)
+		if readBytes > maxConnectHeaders {
+			return fail(fmt.Errorf("connect response headers too large"))
+		}
+		if strings.TrimRight(line, "\r\n") == "" {
+			break
+		}
+		if readErr != nil {
+			return fail(readErr)
+		}
+	}
+	_ = conn.SetDeadline(time.Time{})
+	if reader.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, reader: reader}, nil
+	}
+	return conn, nil
+}
+
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	if c.reader != nil {
+		if c.reader.Buffered() > 0 {
+			return c.reader.Read(p)
+		}
+		c.reader = nil
+	}
+	return c.Conn.Read(p)
 }
 
 // dialContext returns a DialContext func tunneling through the SOCKS proxy.

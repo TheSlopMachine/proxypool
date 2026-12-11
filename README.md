@@ -21,6 +21,21 @@ A high-performance, modular Go proxy pool library designed for public and privat
 go get github.com/TheSlopMachine/proxypool/v2
 ```
 
+### Port-Less Proxy Router
+
+`NewRouter` wraps any `Backend` (`pool.AsBackend()` or a custom implementation) to provide port-less TCP tunneling (`DialContext`), self-healing HTTP transport (`Transport`), and protocol-agnostic connection serving (`ServeConn`):
+
+```go
+router := proxypool.NewRouter(pool.AsBackend())
+defer router.Close()
+
+client := &http.Client{
+	Transport: router.Transport(func(req *http.Request) (proxypool.RoutePolicy, error) {
+		return proxypool.RoutePolicy{Countries: []string{"US", "DE"}}, nil
+	}, nil),
+}
+```
+
 ---
 
 ## Quickstart
