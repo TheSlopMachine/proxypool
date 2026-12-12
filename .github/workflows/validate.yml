@@ -1,0 +1,88 @@
+name: validate
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.agents/**'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.agents/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Check formatting
+        run: make go-fmt-check
+
+      - name: Run go vet
+        run: make go-vet
+
+      - name: Report milestone
+        run: 'echo "static: make go-fmt-check and make go-vet passed" >> "$GITHUB_STEP_SUMMARY"'
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Run Go tests
+        shell: bash
+        run: make go-test
+
+      - name: Run scripts tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cd scripts && GOWORK=off go test ./...
+
+      - name: Report milestone
+        shell: bash
+        run: 'echo "test (${{ matrix.os }}): make go-test passed" >> "$GITHUB_STEP_SUMMARY"'
+
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Run go test with race detector
+        run: make go-test-race
+
+      - name: Run scripts tests with race detector
+        run: cd scripts && GOWORK=off go test -race ./...
+
+      - name: Report milestone
+        run: 'echo "race: make go-test-race passed" >> "$GITHUB_STEP_SUMMARY"'

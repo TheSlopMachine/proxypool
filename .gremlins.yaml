@@ -1,0 +1,28 @@
+silent: false
+
+unleash:
+  integration: false
+  timeout-min: 15s
+  timeout-coefficient: 5
+  workers: 4
+  exclude-files:
+    - "cmd/.*"
+    - "scripts/.*"
+    - "publish\\.go$"
+    - ".*_test\\.go$"
+
+mutants:
+  arithmetic-base:
+    enabled: true
+  conditionals-boundary:
+    enabled: true
+  conditionals-negation:
+    enabled: true
+  increment-decrement:
+    enabled: true
+  invert-negatives:
+    enabled: true
+  invert-logical:
+    enabled: true
+  invert-loopctrl:
+    enabled: true
