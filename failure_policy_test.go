@@ -1,6 +1,9 @@
 package proxypool
 
 import (
+	"context"
+	"io"
+	"net"
 	"reflect"
 	"testing"
 	"time"
@@ -41,6 +44,26 @@ func TestApplyFailureV2(t *testing.T) {
 		applyFailureV2(&state, now, FailTimeout, NetSnapshot{State: NetDown}, false)
 		if !reflect.DeepEqual(state, before) {
 			t.Fatalf("soft failure during network down changed state: before=%+v after=%+v", before, state)
+		}
+	})
+
+	t.Run("soft while network degraded defers a due retry", func(t *testing.T) {
+		dead := base
+		dead.IsDead = true
+		dead.ReviveAt = now.Add(-time.Minute)
+		suspect := base
+		suspect.Suspect = true
+		suspect.ReviveAt = time.Time{}
+		for name, state := range map[string]ProxyState{"dead": dead, "suspect": suspect} {
+			before := state
+			applyFailureV2Config(&state, now, FailTimeout, NetSnapshot{State: NetDegraded}, false, cfg)
+			if want := now.Add(badNetworkRetryDelay); !state.ReviveAt.Equal(want) {
+				t.Fatalf("%s retry = %s, want %s", name, state.ReviveAt.Sub(now), badNetworkRetryDelay)
+			}
+			state.ReviveAt = before.ReviveAt
+			if !reflect.DeepEqual(state, before) {
+				t.Fatalf("%s: soft failure on a degraded network changed more than the retry time: before=%+v after=%+v", name, before, state)
+			}
 		}
 	})
 
@@ -101,6 +124,54 @@ func TestLivenessFailurePromotesToSuspect(t *testing.T) {
 	wantDue := now.Add(10 * time.Second)
 	if state.ReviveAt.Before(wantDue.Add(-time.Millisecond)) || state.ReviveAt.After(wantDue.Add(time.Millisecond)) {
 		t.Fatalf("suspect retry = %s, want %s", state.ReviveAt.Sub(now), wantDue.Sub(now))
+	}
+}
+
+func TestCandidateSoftFailureOnDegradedNetworkIsRequeued(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			// The proxy never answers CONNECT, so the handshake times out.
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+	url := "http://" + listener.Addr().String()
+
+	p, _ := NewPool(NewMemoryCache())
+	p.SetTimeout(TimeoutConfig{Handshake: 100 * time.Millisecond, Probe: 100 * time.Millisecond})
+	p.netHealth.snapshot.Store(&NetSnapshot{State: NetDegraded})
+	task := scheduledTask{url: url, source: "fake", lane: string(laneForeground)}
+	p.sched.mu.Lock()
+	p.sched.inflight[url] = struct{}{}
+	p.sched.laneInflight[task.lane]++
+	p.sched.mu.Unlock()
+
+	p.runCheckHeld(context.Background(), task)
+
+	if state, ok := p.cache.Get(url); ok {
+		t.Fatalf("candidate without a verdict must not be stored: %+v", state)
+	}
+	if listed := p.ListProxies(ProxyFilter{}); len(listed) != 0 {
+		t.Fatalf("candidate without a verdict must not be listed: %+v", listed)
+	}
+	p.sched.mu.Lock()
+	defer p.sched.mu.Unlock()
+	if _, ok := p.sched.queued[url]; !ok {
+		t.Fatal("candidate must return to the candidate queue")
+	}
+	if _, ok := p.sched.inflight[url]; ok || p.sched.laneInflight[task.lane] != 0 {
+		t.Fatalf("candidate must leave the inflight set: lane count %d", p.sched.laneInflight[task.lane])
 	}
 }
 

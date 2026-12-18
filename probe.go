@@ -20,6 +20,10 @@ const (
 	generate204URL  = "http://cp.cloudflare.com/generate_204"
 )
 
+// badNetworkRetryDelay spaces out retries of dead and suspect proxies whose
+// checks fail softly while the local network is degraded or down.
+const badNetworkRetryDelay = 30 * time.Second
+
 // verifyHandshake confirms the proxy tunnels to the handshake target.
 // HTTP(S) proxies answer a raw CONNECT; SOCKS proxies open the same target
 // through their own handshake, with userinfo credentials when present.
@@ -181,6 +185,13 @@ func applyFailureV2Config(state *ProxyState, now time.Time, reason FailReason, n
 		return
 	}
 	if reason.Soft() && net.State != NetGood {
+		// The network may have caused the failure, so the verdict and the
+		// reputation stay. A retry time that already passed moves forward:
+		// the scheduler would pick the proxy again at once and check it in a
+		// tight loop while the network stays bad.
+		if (state.IsDead || state.Suspect) && !state.ReviveAt.After(now) {
+			state.ReviveAt = now.Add(badNetworkRetryDelay)
+		}
 		return
 	}
 

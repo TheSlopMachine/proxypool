@@ -36,6 +36,12 @@ const (
 	defaultMaxAttempts = 3
 	defaultDialTimeout = 10 * time.Second
 	maxCachedTransport = 256
+
+	// A sticky key whose session ended is never read again, so a lookup
+	// alone never drops it. setSticky drops expired entries at most once per
+	// stickySweepInterval, and the table holds at most maxStickyEntries.
+	stickySweepInterval = time.Minute
+	maxStickyEntries    = 65536
 )
 
 // SelectRequest describes a proxy selection query against a Backend.
@@ -164,10 +170,11 @@ type transportKey struct {
 type ProxyRouter struct {
 	backend Backend
 
-	mu         sync.Mutex
-	sticky     map[string]stickyEntry
-	transports map[transportKey]*http.Transport
-	closed     bool
+	mu            sync.Mutex
+	sticky        map[string]stickyEntry
+	stickySweptAt time.Time
+	transports    map[transportKey]*http.Transport
+	closed        bool
 }
 
 // NewRouter creates a ProxyRouter backed by backend.
@@ -216,15 +223,37 @@ func (r *ProxyRouter) setSticky(key, proxyURL string, ttl time.Duration) {
 	if key == "" || proxyURL == "" {
 		return
 	}
+	now := time.Now()
 	var expires time.Time
 	if ttl > 0 {
-		expires = time.Now().Add(ttl)
+		expires = now.Add(ttl)
 	}
 	r.mu.Lock()
 	if !r.closed {
+		r.sweepStickyLocked(now)
 		r.sticky[key] = stickyEntry{proxyURL: proxyURL, expiresAt: expires}
 	}
 	r.mu.Unlock()
+}
+
+// sweepStickyLocked drops expired sticky entries when the last sweep is
+// older than stickySweepInterval, then makes room under maxStickyEntries by
+// dropping arbitrary entries: a lost entry costs one session its affinity.
+func (r *ProxyRouter) sweepStickyLocked(now time.Time) {
+	if now.Sub(r.stickySweptAt) >= stickySweepInterval {
+		r.stickySweptAt = now
+		for key, entry := range r.sticky {
+			if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+				delete(r.sticky, key)
+			}
+		}
+	}
+	for key := range r.sticky {
+		if len(r.sticky) < maxStickyEntries {
+			break
+		}
+		delete(r.sticky, key)
+	}
 }
 
 func (r *ProxyRouter) evictSticky(key, proxyURL string) {

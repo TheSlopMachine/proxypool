@@ -581,6 +581,12 @@ func (p *ProxyPool) applyFailureResult(state *ProxyState, now time.Time, reason 
 		state.ReviveAt = now.Add(10 * time.Second)
 		return true
 	}
+	if state.LastCheckedAt.IsZero() && reason.Soft() && net.State != NetGood {
+		// A candidate gets no verdict from a soft failure on a bad network.
+		// Stored without a check time it would be listed as alive with no
+		// liveness schedule and no source GC, so it goes back to the queue.
+		return false
+	}
 	applyFailureV2Config(state, now, reason, net, false, p.configSnapshot())
 	return true
 }
