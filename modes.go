@@ -59,7 +59,7 @@ func (p *ProxyPool) updateModeState() {
 	cfg := p.config.Resolve()
 	reporter := p.reporter
 	p.mu.RUnlock()
-	alive := len(p.index.list(ProxyFilter{}))
+	alive := p.index.count()
 	current := p.Mode()
 	next := nextMode(current, alive, cfg)
 	if next != current {
@@ -91,7 +91,7 @@ func (p *ProxyPool) refreshStarvedState() {
 	cfg := p.config.Resolve()
 	reporter := p.reporter
 	p.mu.RUnlock()
-	alive := len(p.index.list(ProxyFilter{}))
+	alive := p.index.count()
 	p.sched.mu.Lock()
 	candEmpty := len(p.sched.queued) == 0
 	candInflight := p.sched.laneInflight[string(laneForeground)] + p.sched.laneInflight[string(laneBackground)]

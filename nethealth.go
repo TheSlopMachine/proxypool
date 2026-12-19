@@ -33,6 +33,9 @@ func newNetHealth() *netHealth {
 				Proxy:             nil,
 				DisableKeepAlives: true,
 			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 	h.probe = h.probeURL

@@ -2,6 +2,7 @@ package proxypool
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -36,6 +37,9 @@ const (
 	defaultMaxAttempts = 3
 	defaultDialTimeout = 10 * time.Second
 	maxCachedTransport = 256
+	maxSOCKS4StringLen = 256
+	maxHTTPHeaderBytes = 64 << 10
+	maxHTTPHeaderLine  = 16 << 10
 
 	// A sticky key whose session ended is never read again, so a lookup
 	// alone never drops it. setSticky drops expired entries at most once per
@@ -174,6 +178,7 @@ type ProxyRouter struct {
 	sticky        map[string]stickyEntry
 	stickySweptAt time.Time
 	transports    map[transportKey]*http.Transport
+	defaultDirect *http.Transport
 	closed        bool
 }
 
@@ -193,12 +198,32 @@ func (r *ProxyRouter) Close() {
 	r.mu.Lock()
 	r.closed = true
 	transports := r.transports
+	defaultDirect := r.defaultDirect
 	r.transports = make(map[transportKey]*http.Transport)
+	r.defaultDirect = nil
 	r.sticky = make(map[string]stickyEntry)
 	r.mu.Unlock()
 	for _, tr := range transports {
 		tr.CloseIdleConnections()
 	}
+	if defaultDirect != nil {
+		defaultDirect.CloseIdleConnections()
+	}
+}
+
+func (r *ProxyRouter) sharedDirectTransport() (*http.Transport, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, errors.New("proxypool: router is closed")
+	}
+	if r.defaultDirect == nil {
+		r.defaultDirect = &http.Transport{
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     60 * time.Second,
+		}
+	}
+	return r.defaultDirect, nil
 }
 
 func (r *ProxyRouter) getSticky(key string) string {
@@ -292,9 +317,10 @@ func (r *ProxyRouter) transportFor(proxyURL string, timeout time.Duration) (*htt
 		tr.CloseIdleConnections()
 		return existing, nil
 	}
+	var evicted []*http.Transport
 	if len(r.transports) >= maxCachedTransport {
 		for k, old := range r.transports {
-			old.CloseIdleConnections()
+			evicted = append(evicted, old)
 			delete(r.transports, k)
 			if len(r.transports) < maxCachedTransport {
 				break
@@ -303,6 +329,9 @@ func (r *ProxyRouter) transportFor(proxyURL string, timeout time.Duration) (*htt
 	}
 	r.transports[key] = tr
 	r.mu.Unlock()
+	for _, old := range evicted {
+		old.CloseIdleConnections()
+	}
 	return tr, nil
 }
 
@@ -458,15 +487,16 @@ func (r *ProxyRouter) Transport(policyFn func(*http.Request) (RoutePolicy, error
 		observer = opts.Observer
 		directTransport = opts.DirectTransport
 	}
+	var defaultDirect *http.Transport
+	if directTransport == nil {
+		defaultDirect, _ = r.sharedDirectTransport()
+	}
 	return &routerRoundTripper{
 		router:          r,
 		policyFn:        policyFn,
 		observer:        observer,
 		directTransport: directTransport,
-		defaultDirect: &http.Transport{
-			MaxIdleConnsPerHost: 8,
-			IdleConnTimeout:     60 * time.Second,
-		},
+		defaultDirect:   defaultDirect,
 	}
 }
 
@@ -497,7 +527,14 @@ func (rt *routerRoundTripper) doDirect(req *http.Request, policy RoutePolicy) (*
 		defer tr.CloseIdleConnections()
 		return tr.RoundTrip(req)
 	}
-	return rt.defaultDirect.RoundTrip(req)
+	if rt.defaultDirect != nil {
+		return rt.defaultDirect.RoundTrip(req)
+	}
+	tr, err := rt.router.sharedDirectTransport()
+	if err != nil {
+		return nil, err
+	}
+	return tr.RoundTrip(req)
 }
 
 func (rt *routerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -574,6 +611,10 @@ func (rt *routerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		if err != nil {
 			lastErr = err
 			exclude = append(exclude, proxyURL)
+			if req.Body != nil && req.Body != http.NoBody && !canReplayBody {
+				_ = req.Body.Close()
+				break
+			}
 			continue
 		}
 
@@ -622,9 +663,11 @@ func (rt *routerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 
 	if policy.Fallback == FallbackDirect && ctx.Err() == nil && canReplayBody {
 		if req.GetBody != nil {
-			if body, berr := req.GetBody(); berr == nil {
-				req.Body = body
+			body, berr := req.GetBody()
+			if berr != nil {
+				return nil, berr
 			}
+			req.Body = body
 		}
 		start := time.Now()
 		resp, derr := rt.doDirect(req, policy)
@@ -641,6 +684,9 @@ func (rt *routerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 	if lastErr == nil {
 		lastErr = ErrNoProxy
+	}
+	if req.Body != nil && req.Body != http.NoBody && canReplayBody {
+		_ = req.Body.Close()
 	}
 	return nil, lastErr
 }
@@ -781,7 +827,60 @@ func (r *ProxyRouter) serveSOCKS5(ctx context.Context, conn net.Conn, reader *bu
 	if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return err
 	}
-	return pipeConnWithReader(conn, reader, upstream)
+	return pipeConnWithReader(ctx, conn, reader, upstream)
+}
+
+func readCString(reader *bufio.Reader, maxLen int) (string, error) {
+	buf := make([]byte, 0, min(64, maxLen))
+	for {
+		b, err := reader.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if b == 0x00 {
+			return string(buf), nil
+		}
+		if len(buf) >= maxLen {
+			return "", fmt.Errorf("socks4 string exceeds %d bytes", maxLen)
+		}
+		buf = append(buf, b)
+	}
+}
+
+func readBoundedHTTPRequest(reader *bufio.Reader, maxHeaderBytes, maxLineBytes int) (*http.Request, error) {
+	var header bytes.Buffer
+	for {
+		lineLen := 0
+		for {
+			chunk, isPrefix, err := reader.ReadLine()
+			if err != nil {
+				return nil, err
+			}
+			lineLen += len(chunk)
+			if lineLen > maxLineBytes {
+				return nil, errors.New("http request header line too large")
+			}
+			if header.Len()+len(chunk)+2 > maxHeaderBytes {
+				return nil, errors.New("http request headers too large")
+			}
+			header.Write(chunk)
+			if !isPrefix {
+				break
+			}
+		}
+		header.WriteString("\r\n")
+		if lineLen == 0 {
+			break
+		}
+	}
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(header.Bytes())))
+	if err != nil {
+		return nil, err
+	}
+	if req.Method != http.MethodConnect && (req.ContentLength != 0 || len(req.TransferEncoding) > 0) {
+		return http.ReadRequest(bufio.NewReader(io.MultiReader(bytes.NewReader(header.Bytes()), reader)))
+	}
+	return req, nil
 }
 
 func (r *ProxyRouter) serveSOCKS4(ctx context.Context, conn net.Conn, reader *bufio.Reader, policy RoutePolicy) error {
@@ -794,17 +893,17 @@ func (r *ProxyRouter) serveSOCKS4(ctx context.Context, conn net.Conn, reader *bu
 		return fmt.Errorf("socks4 unsupported command 0x%02x", hdr[1])
 	}
 	port := int(binary.BigEndian.Uint16(hdr[2:4]))
-	// Drain null-terminated userid.
-	if _, err := reader.ReadBytes(0x00); err != nil {
+	// Drain bounded null-terminated userid.
+	if _, err := readCString(reader, maxSOCKS4StringLen); err != nil {
 		return err
 	}
 	var host string
 	if hdr[4] == 0 && hdr[5] == 0 && hdr[6] == 0 && hdr[7] != 0 {
-		domain, err := reader.ReadBytes(0x00)
+		domain, err := readCString(reader, maxSOCKS4StringLen)
 		if err != nil {
 			return err
 		}
-		host = strings.TrimSuffix(string(domain), "\x00")
+		host = domain
 	} else {
 		host = net.IP(hdr[4:8]).String()
 	}
@@ -818,11 +917,11 @@ func (r *ProxyRouter) serveSOCKS4(ctx context.Context, conn net.Conn, reader *bu
 	if _, err := conn.Write([]byte{0x00, 0x5A, 0, 0, 0, 0, 0, 0}); err != nil {
 		return err
 	}
-	return pipeConnWithReader(conn, reader, upstream)
+	return pipeConnWithReader(ctx, conn, reader, upstream)
 }
 
 func (r *ProxyRouter) serveHTTPProxy(ctx context.Context, conn net.Conn, reader *bufio.Reader, policy RoutePolicy) error {
-	req, err := http.ReadRequest(reader)
+	req, err := readBoundedHTTPRequest(reader, maxHTTPHeaderBytes, maxHTTPHeaderLine)
 	if err != nil {
 		return err
 	}
@@ -840,7 +939,7 @@ func (r *ProxyRouter) serveHTTPProxy(ctx context.Context, conn net.Conn, reader 
 		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return err
 		}
-		return pipeConnWithReader(conn, reader, upstream)
+		return pipeConnWithReader(ctx, conn, reader, upstream)
 	}
 
 	req = req.WithContext(ctx)
@@ -870,7 +969,14 @@ func (r *ProxyRouter) serveHTTPProxy(ctx context.Context, conn net.Conn, reader 
 	return resp.Write(conn)
 }
 
-func pipeConnWithReader(client net.Conn, reader *bufio.Reader, upstream net.Conn) error {
+func pipeConnWithReader(ctx context.Context, client net.Conn, reader *bufio.Reader, upstream net.Conn) error {
+	if ctx != nil && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			_ = client.Close()
+			_ = upstream.Close()
+		})
+		defer stop()
+	}
 	if n := reader.Buffered(); n > 0 {
 		pending := make([]byte, n)
 		if _, err := io.ReadFull(reader, pending); err != nil {

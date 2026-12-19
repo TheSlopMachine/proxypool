@@ -3,9 +3,12 @@ package proxypool
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -45,7 +48,9 @@ type scheduler struct {
 	inflight map[string]struct{}
 
 	liveHeap     scheduleHeap
+	liveItems    map[string]*scheduleItem
 	reviveHeap   scheduleHeap
+	reviveItems  map[string]*scheduleItem
 	forcedQ      []string
 	forced       map[string]struct{}
 	laneInflight map[string]int
@@ -81,11 +86,13 @@ func NewPool(cache CacheSource) (*ProxyPool, error) {
 		index:            newAliveIndex(),
 		netHealth:        newNetHealth(),
 		sched: &scheduler{
-			queued:    make(map[string]struct{}),
-			hinted:    make(map[string][]queuedCandidate),
-			inflight:  make(map[string]struct{}),
-			wake:      make(chan struct{}, 1),
-			ingestReq: make(chan struct{}, 1),
+			queued:      make(map[string]struct{}),
+			hinted:      make(map[string][]queuedCandidate),
+			inflight:    make(map[string]struct{}),
+			liveItems:   make(map[string]*scheduleItem),
+			reviveItems: make(map[string]*scheduleItem),
+			wake:        make(chan struct{}, 1),
+			ingestReq:   make(chan struct{}, 1),
 		},
 	}
 	pool.demands = newDemandRegistry()
@@ -255,7 +262,11 @@ func (p *ProxyPool) Refresh() {
 	p.seedDueStates(now)
 
 	ctx := context.Background()
-	var wg sync.WaitGroup
+	var (
+		wg         sync.WaitGroup
+		deferredMu sync.Mutex
+		deferred   []scheduledTask
+	)
 	for {
 		task, ok := p.nextRefreshTask(time.Now().UTC())
 		if !ok {
@@ -269,10 +280,18 @@ func (p *ProxyPool) Refresh() {
 		go func(task scheduledTask) {
 			defer wg.Done()
 			defer p.limiter.Release()
-			p.runCheckHeld(ctx, task)
+			if !p.runCheck(ctx, task, false) && task.source != "" {
+				p.unmarkInflight(task.url, task.lane)
+				deferredMu.Lock()
+				deferred = append(deferred, task)
+				deferredMu.Unlock()
+			}
 		}(task)
 	}
 	wg.Wait()
+	for _, task := range deferred {
+		p.requeueTask(task, time.Now().UTC().Add(30*time.Second))
+	}
 }
 
 func (p *ProxyPool) nextTask(now time.Time) (scheduledTask, bool) {
@@ -286,9 +305,10 @@ func (p *ProxyPool) nextRefreshTask(now time.Time) (scheduledTask, bool) {
 	p.sched.mu.Lock()
 	defer p.sched.mu.Unlock()
 	for len(p.sched.forcedQ) > 0 {
-		url := p.sched.forcedQ[0]
-		p.sched.forcedQ = p.sched.forcedQ[1:]
-		delete(p.sched.forced, url)
+		url, ok := p.sched.popForcedLocked()
+		if !ok {
+			break
+		}
 		if _, ok := p.sched.inflight[url]; ok {
 			continue
 		}
@@ -305,7 +325,7 @@ func (p *ProxyPool) nextRefreshTask(now time.Time) (scheduledTask, bool) {
 		if item.DueAt.After(now) {
 			break
 		}
-		item = p.sched.liveHeap.PopDue(now)
+		item = p.sched.liveHeap.popDueTracked(now, p.sched.liveItems)
 		state, ok := cache.Get(item.URL)
 		if !ok || state.IsDead {
 			continue
@@ -331,7 +351,7 @@ func (p *ProxyPool) nextRefreshTask(now time.Time) (scheduledTask, bool) {
 		if item.DueAt.After(now) {
 			break
 		}
-		item = p.sched.reviveHeap.PopDue(now)
+		item = p.sched.reviveHeap.popDueTracked(now, p.sched.reviveItems)
 		state, ok := cache.Get(item.URL)
 		if !ok || !state.IsDead || !sameDue(item.DueAt, state.ReviveAt) {
 			continue
@@ -419,42 +439,50 @@ func (p *ProxyPool) requeueTask(task scheduledTask, due time.Time) {
 			p.sched.candQ = append(p.sched.candQ, queuedCandidate{URL: task.url, Source: task.source})
 		}
 	} else if task.lane == string(laneLiveness) {
-		heapPush(&p.sched.liveHeap, task.url, due)
+		heapPushUnique(&p.sched.liveHeap, p.sched.liveItems, task.url, due)
 	} else if task.lane == string(laneRevival) {
-		heapPush(&p.sched.reviveHeap, task.url, due)
+		heapPushUnique(&p.sched.reviveHeap, p.sched.reviveItems, task.url, due)
 	}
 	p.sched.mu.Unlock()
 	p.signalWake()
 }
 
 func (p *ProxyPool) runCheckHeld(ctx context.Context, task scheduledTask) {
+	_ = p.runCheck(ctx, task, true)
+}
+
+func (p *ProxyPool) runCheck(ctx context.Context, task scheduledTask, requeueCandidate bool) bool {
 	state, ok := p.loadTaskState(task)
 	if !ok {
 		p.unmarkInflight(task.url, task.lane)
-		return
+		return true
 	}
 	updated, report, ok, panicked := p.performCheckGuarded(ctx, state, task.lane, task.forced)
 	if panicked {
 		// The task is dropped, not requeued: a deterministic panic would
 		// otherwise repeat on every retry.
 		p.unmarkInflight(task.url, task.lane)
-		return
+		return true
 	}
 	if !ok {
-		p.requeueTask(task, time.Now().UTC().Add(30*time.Second))
-		return
+		if requeueCandidate || task.source == "" {
+			p.requeueTask(task, time.Now().UTC().Add(30*time.Second))
+		}
+		return false
 	}
 
-	p.mu.RLock()
+	p.mu.Lock()
 	cache := p.cache
 	reporter := p.reporter
 	cfg := p.config.Resolve()
-	p.mu.RUnlock()
 	if current, exists := cache.Get(updated.URL); exists {
 		updated = mergeManualMark(current, updated)
 	}
 	cache.Set(updated)
-	p.finishState(updated, cfg, task.lane)
+	_, isIndexed := cache.(*indexedCacheSource)
+	p.mu.Unlock()
+
+	p.finishStateIndexed(updated, cfg, task.lane, !isIndexed)
 	func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
@@ -463,6 +491,7 @@ func (p *ProxyPool) runCheckHeld(ctx context.Context, task scheduledTask) {
 		}()
 		reporter.ReportProxy(reportForState(report, updated))
 	}()
+	return true
 }
 
 // performCheckGuarded runs performCheck and converts a panic into a reported
@@ -500,7 +529,8 @@ func (p *ProxyPool) performCheck(ctx context.Context, state ProxyState, lane str
 	state.FailReason = FailNone
 
 	hctx, cancel := context.WithTimeout(ctx, timeouts.Handshake)
-	handshakeErr := verifyHandshake(hctx, state.URL, timeouts.Handshake)
+	control := p.dialControl()
+	handshakeErr := verifyHandshakeWithControl(hctx, state.URL, timeouts.Handshake, control)
 	cancel()
 	if handshakeErr != nil {
 		state.FailReason = classifyError(wrapCheckError("handshake", handshakeErr))
@@ -526,7 +556,7 @@ func (p *ProxyPool) performCheck(ctx context.Context, state ProxyState, lane str
 
 	needLocation := state.Location == ""
 	pctx, cancel := context.WithTimeout(ctx, timeouts.Probe)
-	latency, location, probeErr := probeEndpoint(pctx, state.URL, needLocation, timeouts.Probe)
+	latency, location, probeErr := probeEndpointWithControl(pctx, state.URL, needLocation, timeouts.Probe, control)
 	cancel()
 	if probeErr != nil {
 		state.FailReason = classifyError(wrapCheckError("probe", probeErr))
@@ -591,6 +621,25 @@ func (p *ProxyPool) applyFailureResult(state *ProxyState, now time.Time, reason 
 	return true
 }
 
+func (p *ProxyPool) dialControl() dialControlFunc {
+	p.mu.RLock()
+	allowed := p.candidateAllowed
+	p.mu.RUnlock()
+	if allowed == nil {
+		return nil
+	}
+	return func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		if !allowed(host) {
+			return fmt.Errorf("%w: resolved address %s blocked by policy", ErrTargetBlocked, host)
+		}
+		return nil
+	}
+}
+
 func (p *ProxyPool) configSnapshot() Config {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -627,38 +676,48 @@ func (p *ProxyPool) loadTaskState(task scheduledTask) (ProxyState, bool) {
 }
 
 func (p *ProxyPool) finishState(state ProxyState, cfg Config, lane string) {
+	p.finishStateIndexed(state, cfg, lane, true)
+}
+
+func (p *ProxyPool) finishStateIndexed(state ProxyState, cfg Config, lane string, upsertIndex bool) {
 	p.sched.mu.Lock()
 	delete(p.sched.inflight, state.URL)
 	if p.sched.laneInflight[lane] > 0 {
 		p.sched.laneInflight[lane]--
 	}
 	if state.IsDead {
+		heapRemoveUnique(&p.sched.liveHeap, p.sched.liveItems, state.URL)
 		p.sched.scheduleReviveLocked(state)
 	} else {
+		heapRemoveUnique(&p.sched.reviveHeap, p.sched.reviveItems, state.URL)
 		p.sched.scheduleLiveLocked(state, cfg)
 	}
 	p.sched.mu.Unlock()
-	p.index.upsert(state)
+	if upsertIndex {
+		p.index.upsert(state)
+	}
 	p.signalWake()
 }
 
 func (s *scheduler) scheduleLiveLocked(state ProxyState, cfg Config) {
 	due := nextLiveDue(state, cfg)
 	if !due.IsZero() {
-		heapPush(&s.liveHeap, state.URL, due)
+		heapPushUnique(&s.liveHeap, s.liveItems, state.URL, due)
 	}
 }
 
 func (s *scheduler) scheduleReviveLocked(state ProxyState) {
 	if !state.ReviveAt.IsZero() {
-		heapPush(&s.reviveHeap, state.URL, state.ReviveAt)
+		heapPushUnique(&s.reviveHeap, s.reviveItems, state.URL, state.ReviveAt)
 	}
 }
 
 func (s *scheduler) rebuildHeaps(states []ProxyState, cfg Config, now time.Time) {
 	s.mu.Lock()
 	s.liveHeap = nil
+	s.liveItems = make(map[string]*scheduleItem)
 	s.reviveHeap = nil
+	s.reviveItems = make(map[string]*scheduleItem)
 	s.candQ = nil
 	s.candHead = 0
 	s.queued = make(map[string]struct{})
@@ -675,7 +734,7 @@ func (s *scheduler) rebuildHeaps(states []ProxyState, cfg Config, now time.Time)
 			if state.Suspect {
 				due = now
 			}
-			heapPush(&s.liveHeap, state.URL, due)
+			heapPushUnique(&s.liveHeap, s.liveItems, state.URL, due)
 		}
 	}
 	s.mu.Unlock()
@@ -696,15 +755,6 @@ func nextLiveDue(state ProxyState, cfg Config) time.Time {
 
 func sameDue(a, b time.Time) bool {
 	return !a.IsZero() && !b.IsZero() && a.Equal(b)
-}
-
-func heapPush(h *scheduleHeap, url string, due time.Time) {
-	if due.IsZero() {
-		return
-	}
-	item := &scheduleItem{URL: url, DueAt: due}
-	// Push without importing heap in this file via the local helper method below.
-	heapPushItem(h, item)
 }
 
 func dropUnchecked(cache CacheSource, now time.Time) {
@@ -801,16 +851,24 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 
 	// GC is restricted to persisted banned proxies that stopped appearing in sources.
 	// Non-public hosts persisted before the ingest filter existed leave too.
+	_, isIndexed := cache.(*indexedCacheSource)
+	var removed []string
 	for _, state := range cache.All() {
 		if endpoint, err := normalizeProxyURL(state.URL); err == nil && !p.candidateAllowed(endpoint.Host) {
 			cache.Delete(state.URL)
-			p.index.delete(state.URL)
+			if !isIndexed {
+				p.index.delete(state.URL)
+			}
+			removed = append(removed, state.URL)
 			rejectedCount++
 			continue
 		}
 		if state.IsDead && !state.LastSeenInSource.IsZero() && now.Sub(state.LastSeenInSource) > cfg.SourceGCAge {
 			cache.Delete(state.URL)
-			p.index.delete(state.URL)
+			if !isIndexed {
+				p.index.delete(state.URL)
+			}
+			removed = append(removed, state.URL)
 		}
 	}
 
@@ -818,6 +876,10 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 	p.config = cfg
 	p.mu.Unlock()
 	p.sched.mu.Lock()
+	for _, url := range removed {
+		heapRemoveUnique(&p.sched.liveHeap, p.sched.liveItems, url)
+		heapRemoveUnique(&p.sched.reviveHeap, p.sched.reviveItems, url)
+	}
 	p.sched.lastIngestAt = now
 	p.sched.pruneHintedLocked()
 	p.sched.mu.Unlock()
@@ -891,14 +953,15 @@ func (p *ProxyPool) Suspect(url string, reason FailReason) bool {
 	if url == "" {
 		return false
 	}
-	p.mu.RLock()
+	p.mu.Lock()
 	cache := p.cache
-	p.mu.RUnlock()
 	if cache == nil {
+		p.mu.Unlock()
 		return false
 	}
 	state, ok := cache.Get(url)
 	if !ok || state.IsDead || state.Suspect {
+		p.mu.Unlock()
 		return false
 	}
 	now := time.Now().UTC()
@@ -908,10 +971,13 @@ func (p *ProxyPool) Suspect(url string, reason FailReason) bool {
 	state.ReviveAt = now
 	state.LastCheckedAt = now
 	cache.Set(state)
-	p.index.upsert(state)
+	_, isIndexed := cache.(*indexedCacheSource)
+	p.mu.Unlock()
+	if !isIndexed {
+		p.index.upsert(state)
+	}
 	p.sched.mu.Lock()
-	delete(p.sched.inflight, url)
-	heapPush(&p.sched.liveHeap, url, now)
+	heapPushUnique(&p.sched.liveHeap, p.sched.liveItems, url, now)
 	p.sched.mu.Unlock()
 	p.signalWake()
 	return true
@@ -991,6 +1057,7 @@ func (p *ProxyPool) MarkDead(url, reason string) bool {
 			break
 		}
 	}
+	state.Metadata = cloneMetadata(state.Metadata)
 	if state.Metadata == nil {
 		state.Metadata = make(map[string]string)
 	}
@@ -1008,23 +1075,31 @@ func (p *ProxyPool) MarkDead(url, reason string) bool {
 	cache := p.cache
 	reporter := p.reporter
 	cfg := p.config.Resolve()
+	cache.Set(state)
+	_, isIndexed := cache.(*indexedCacheSource)
 	p.mu.Unlock()
 
-	cache.Set(state)
-	p.finishState(state, cfg, "manual")
-	reporter.ReportProxy(ProxyReport{
-		Timestamp:  now,
-		URL:        state.URL,
-		Source:     state.Source,
-		Location:   state.Location,
-		FailReason: state.FailReason,
-		Lane:       "manual",
-		IsDead:     state.IsDead,
-		Score:      state.Score,
-		Penalty:    state.Penalty,
-		ReviveAt:   state.ReviveAt,
-		Latency:    state.Latency,
-	})
+	p.finishStateIndexed(state, cfg, "manual", !isIndexed)
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				p.reportPanic("report_proxy", recovered)
+			}
+		}()
+		reporter.ReportProxy(ProxyReport{
+			Timestamp:  now,
+			URL:        state.URL,
+			Source:     state.Source,
+			Location:   state.Location,
+			FailReason: state.FailReason,
+			Lane:       "manual",
+			IsDead:     state.IsDead,
+			Score:      state.Score,
+			Penalty:    state.Penalty,
+			ReviveAt:   state.ReviveAt,
+			Latency:    state.Latency,
+		})
+	}()
 	return true
 }
 
@@ -1040,6 +1115,7 @@ func mergeManualMark(current, updated ProxyState) ProxyState {
 	if !current.LastCheckedAt.IsZero() && current.LastCheckedAt.After(updated.LastCheckedAt) {
 		updated.LastCheckedAt = current.LastCheckedAt
 	}
+	updated.Metadata = cloneMetadata(updated.Metadata)
 	if updated.Metadata == nil {
 		updated.Metadata = make(map[string]string)
 	}
@@ -1078,6 +1154,7 @@ func (p *ProxyPool) UpdateMetadata(url string, update func(map[string]string)) {
 	if !ok {
 		return
 	}
+	state.Metadata = cloneMetadata(state.Metadata)
 	if state.Metadata == nil {
 		state.Metadata = make(map[string]string)
 	}

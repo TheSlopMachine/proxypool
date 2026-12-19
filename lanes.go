@@ -150,7 +150,14 @@ func (p *ProxyPool) laneLoop(name lane) {
 			p.requeueTask(task, time.Now().UTC().Add(30*time.Second))
 			return
 		}
-		if err := p.limiter.Acquire(p.sched.ctx); err != nil {
+		p.sched.mu.Lock()
+		ctx := p.sched.ctx
+		p.sched.mu.Unlock()
+		if ctx == nil {
+			p.requeueTask(task, time.Now().UTC().Add(30*time.Second))
+			return
+		}
+		if err := p.limiter.Acquire(ctx); err != nil {
 			p.requeueTask(task, time.Now().UTC().Add(30*time.Second))
 			return
 		}
@@ -160,11 +167,11 @@ func (p *ProxyPool) laneLoop(name lane) {
 			continue
 		}
 		p.sched.wg.Add(1)
-		go func() {
+		go func(ctx context.Context, task scheduledTask) {
 			defer p.sched.wg.Done()
 			defer p.limiter.Release()
-			p.runCheckHeld(p.sched.ctx, task)
-		}()
+			p.runCheckHeld(ctx, task)
+		}(ctx, task)
 	}
 }
 
@@ -240,9 +247,9 @@ func (p *ProxyPool) nextLaneTask(name lane, now time.Time) (scheduledTask, bool)
 	caps := laneCapsFor(mode, starved, need.Hot, p.limiter.Limit(), p.replenishBoost(need, mode))
 	cache := p.cacheSnapshot()
 	cfg := p.configSnapshot()
-	var states []ProxyState
+	var deadCandidates []deadEntry
 	if name == laneRevival && starved {
-		states = cache.All()
+		deadCandidates = p.index.allDead()
 	}
 	p.sched.mu.Lock()
 	defer p.sched.mu.Unlock()
@@ -264,7 +271,7 @@ func (p *ProxyPool) nextLaneTask(name lane, now time.Time) (scheduledTask, bool)
 			if item.DueAt.After(now) {
 				break
 			}
-			item = p.sched.liveHeap.PopDue(now)
+			item = p.sched.liveHeap.popDueTracked(now, p.sched.liveItems)
 			state, ok := cache.Get(item.URL)
 			if !ok {
 				p.index.delete(item.URL)
@@ -287,9 +294,10 @@ func (p *ProxyPool) nextLaneTask(name lane, now time.Time) (scheduledTask, bool)
 		}
 	case laneRevival:
 		for len(p.sched.forcedQ) > 0 {
-			url := p.sched.forcedQ[0]
-			p.sched.forcedQ = p.sched.forcedQ[1:]
-			delete(p.sched.forced, url)
+			url, ok := p.sched.popForcedLocked()
+			if !ok {
+				break
+			}
 			state, ok := cache.Get(url)
 			if !ok || !state.IsDead {
 				continue
@@ -302,14 +310,14 @@ func (p *ProxyPool) nextLaneTask(name lane, now time.Time) (scheduledTask, bool)
 			return scheduledTask{url: url, lane: string(name), forced: true}, true
 		}
 		if starved {
-			return p.nextStarvedRevivalLocked(name, now, states)
+			return p.nextStarvedRevivalLocked(name, now, deadCandidates)
 		}
 		for p.sched.reviveHeap.Len() > 0 {
 			item := p.sched.reviveHeap[0]
 			if item.DueAt.After(now) {
 				break
 			}
-			item = p.sched.reviveHeap.PopDue(now)
+			item = p.sched.reviveHeap.popDueTracked(now, p.sched.reviveItems)
 			state, ok := cache.Get(item.URL)
 			if !ok || !state.IsDead || !sameDue(item.DueAt, state.ReviveAt) {
 				continue
@@ -370,23 +378,20 @@ func (p *ProxyPool) laneQueuedLocked(name lane, now time.Time) int {
 	return count
 }
 
-func (p *ProxyPool) nextStarvedRevivalLocked(name lane, now time.Time, states []ProxyState) (scheduledTask, bool) {
+func (p *ProxyPool) nextStarvedRevivalLocked(name lane, now time.Time, entries []deadEntry) (scheduledTask, bool) {
 	if name != laneRevival {
 		return scheduledTask{}, false
 	}
-	candidates := make([]ProxyState, 0)
-	for _, state := range states {
-		if state.IsDead {
-			if _, ok := p.sched.inflight[state.URL]; !ok {
-				candidates = append(candidates, state)
-			}
+	candidates := make([]deadEntry, 0, len(entries))
+	for _, entry := range entries {
+		if _, ok := p.sched.inflight[entry.URL]; !ok {
+			candidates = append(candidates, entry)
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		si, sj := candidates[i], candidates[j]
-		softI, softJ := si.FailReason.Soft(), sj.FailReason.Soft()
-		if softI != softJ {
-			return softI
+		if si.Soft != sj.Soft {
+			return si.Soft
 		}
 		if si.ReviveAt.IsZero() != sj.ReviveAt.IsZero() {
 			return !si.ReviveAt.IsZero()
@@ -396,10 +401,10 @@ func (p *ProxyPool) nextStarvedRevivalLocked(name lane, now time.Time, states []
 	if len(candidates) == 0 {
 		return scheduledTask{}, false
 	}
-	state := candidates[0]
-	p.sched.inflight[state.URL] = struct{}{}
+	entry := candidates[0]
+	p.sched.inflight[entry.URL] = struct{}{}
 	p.sched.laneInflight[string(laneRevival)]++
-	return scheduledTask{url: state.URL, lane: string(laneRevival)}, true
+	return scheduledTask{url: entry.URL, lane: string(laneRevival)}, true
 }
 
 func (p *ProxyPool) cacheSnapshot() CacheSource {

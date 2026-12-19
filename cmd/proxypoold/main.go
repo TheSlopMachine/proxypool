@@ -251,22 +251,10 @@ func main() {
 	// 429/407/403/5xx). Marking goes through Pool.MarkDead so the proxy
 	// leaves the alive index on the existing escalating schedule; this map
 	// only counts recent limited marks for the status surface.
-	var limitedMu sync.Mutex
-	limited := make(map[string]time.Time)
-	pruneLimited := func() {
-		cutoff := time.Now().Add(-24 * time.Hour)
-		for url, at := range limited {
-			if at.Before(cutoff) {
-				delete(limited, url)
-			}
-		}
-	}
+	limited := newLimitedRegistry(24*time.Hour, 16384)
 	mux.HandleFunc("/stats", withAuth(func(w http.ResponseWriter, _ *http.Request) {
 		stats := pool.Snapshot()
-		limitedMu.Lock()
-		pruneLimited()
-		limitedCount := len(limited)
-		limitedMu.Unlock()
+		limitedCount := limited.Count(time.Now())
 		out := map[string]any{
 			"enabled": true,
 			"alive":   stats.Alive,
@@ -336,9 +324,7 @@ func main() {
 		_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body)
 		if body.URL != "" {
 			pool.MarkDead(body.URL, body.Reason)
-			limitedMu.Lock()
-			limited[body.URL] = time.Now()
-			limitedMu.Unlock()
+			limited.Mark(body.URL, time.Now())
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -374,5 +360,60 @@ func main() {
 	if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintf(os.Stderr, "proxypoold serve: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+type limitedRegistry struct {
+	mu      sync.Mutex
+	entries map[string]time.Time
+	ttl     time.Duration
+	maxSize int
+	sweptAt time.Time
+}
+
+func newLimitedRegistry(ttl time.Duration, maxSize int) *limitedRegistry {
+	return &limitedRegistry{
+		entries: make(map[string]time.Time),
+		ttl:     ttl,
+		maxSize: maxSize,
+	}
+}
+
+func (r *limitedRegistry) Mark(url string, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if now.Sub(r.sweptAt) >= time.Minute || len(r.entries) >= r.maxSize {
+		r.pruneLocked(now)
+	}
+	if _, exists := r.entries[url]; !exists && r.maxSize > 0 && len(r.entries) >= r.maxSize {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, at := range r.entries {
+			if oldestKey == "" || at.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = at
+			}
+		}
+		if oldestKey != "" {
+			delete(r.entries, oldestKey)
+		}
+	}
+	r.entries[url] = now
+}
+
+func (r *limitedRegistry) Count(now time.Time) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneLocked(now)
+	return len(r.entries)
+}
+
+func (r *limitedRegistry) pruneLocked(now time.Time) {
+	r.sweptAt = now
+	cutoff := now.Add(-r.ttl)
+	for url, at := range r.entries {
+		if at.Before(cutoff) {
+			delete(r.entries, url)
+		}
 	}
 }

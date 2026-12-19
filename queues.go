@@ -36,9 +36,14 @@ func (s *scheduler) popCandidateLocked(want map[string]struct{}) (queuedCandidat
 			list := s.hinted[country]
 			for len(list) > 0 {
 				item := list[0]
+				list[0] = queuedCandidate{}
 				list = list[1:]
 				if s.takeQueuedLocked(item.URL) {
-					s.hinted[country] = list
+					if len(list) == 0 {
+						delete(s.hinted, country)
+					} else {
+						s.hinted[country] = list
+					}
 					return item, true
 				}
 			}
@@ -47,6 +52,7 @@ func (s *scheduler) popCandidateLocked(want map[string]struct{}) (queuedCandidat
 	}
 	for s.candHead < len(s.candQ) {
 		item := s.candQ[s.candHead]
+		s.candQ[s.candHead] = queuedCandidate{}
 		s.candHead++
 		if !s.takeQueuedLocked(item.URL) {
 			continue
@@ -64,6 +70,20 @@ func (s *scheduler) popCandidateLocked(want map[string]struct{}) (queuedCandidat
 	return queuedCandidate{}, false
 }
 
+func (s *scheduler) popForcedLocked() (string, bool) {
+	for len(s.forcedQ) > 0 {
+		url := s.forcedQ[0]
+		s.forcedQ[0] = ""
+		s.forcedQ = s.forcedQ[1:]
+		if len(s.forcedQ) == 0 {
+			s.forcedQ = nil
+		}
+		delete(s.forced, url)
+		return url, true
+	}
+	return "", false
+}
+
 // pruneHintedLocked drops hint entries whose candidate is no longer queued.
 func (s *scheduler) pruneHintedLocked() {
 	for country, list := range s.hinted {
@@ -73,6 +93,7 @@ func (s *scheduler) pruneHintedLocked() {
 				kept = append(kept, item)
 			}
 		}
+		clear(list[len(kept):])
 		if len(kept) == 0 {
 			delete(s.hinted, country)
 			continue
@@ -120,6 +141,44 @@ func (h *scheduleHeap) PopDue(now time.Time) *scheduleItem {
 	return heap.Pop(h).(*scheduleItem)
 }
 
-func heapPushItem(h *scheduleHeap, item *scheduleItem) {
+func (h *scheduleHeap) popDueTracked(now time.Time, items map[string]*scheduleItem) *scheduleItem {
+	item := h.PopDue(now)
+	if item != nil && items != nil {
+		if cur, ok := items[item.URL]; ok && cur == item {
+			delete(items, item.URL)
+		}
+	}
+	return item
+}
+
+func heapPushUnique(h *scheduleHeap, items map[string]*scheduleItem, url string, due time.Time) {
+	if due.IsZero() {
+		return
+	}
+	if items != nil {
+		if existing, ok := items[url]; ok && existing.index >= 0 && existing.index < len(*h) {
+			existing.DueAt = due
+			heap.Fix(h, existing.index)
+			return
+		}
+	}
+	item := &scheduleItem{URL: url, DueAt: due}
 	heap.Push(h, item)
+	if items != nil {
+		items[url] = item
+	}
+}
+
+func heapRemoveUnique(h *scheduleHeap, items map[string]*scheduleItem, url string) {
+	if items == nil {
+		return
+	}
+	item, ok := items[url]
+	if !ok {
+		return
+	}
+	delete(items, url)
+	if item.index >= 0 && item.index < len(*h) {
+		heap.Remove(h, item.index)
+	}
 }

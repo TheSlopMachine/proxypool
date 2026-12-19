@@ -113,37 +113,27 @@ func (p *ProxyPool) queueDemandRevivals(now time.Time) int {
 	if len(need.Countries) == 0 {
 		return 0
 	}
-	var picks []ProxyState
-	for _, state := range p.cacheSnapshot().All() {
-		if !state.IsDead || now.Sub(state.LastCheckedAt) < demandReviveCooldown {
-			continue
-		}
-		if _, ok := need.Countries[strings.ToUpper(state.Location)]; !ok {
-			continue
-		}
-		picks = append(picks, state)
-	}
+	picks := p.index.deadInCountries(need.Countries, now, demandReviveCooldown)
 	sort.Slice(picks, func(i, j int) bool {
-		si, sj := picks[i].FailReason.Soft(), picks[j].FailReason.Soft()
-		if si != sj {
-			return si
+		if picks[i].Soft != picks[j].Soft {
+			return picks[i].Soft
 		}
 		return picks[i].ReviveAt.Before(picks[j].ReviveAt)
 	})
 	queued := 0
 	p.sched.mu.Lock()
-	for _, state := range picks {
+	for _, entry := range picks {
 		if queued >= demandReviveBatch {
 			break
 		}
-		if _, busy := p.sched.inflight[state.URL]; busy {
+		if _, busy := p.sched.inflight[entry.URL]; busy {
 			continue
 		}
-		if _, ok := p.sched.forced[state.URL]; ok {
+		if _, ok := p.sched.forced[entry.URL]; ok {
 			continue
 		}
-		p.sched.forced[state.URL] = struct{}{}
-		p.sched.forcedQ = append(p.sched.forcedQ, state.URL)
+		p.sched.forced[entry.URL] = struct{}{}
+		p.sched.forcedQ = append(p.sched.forcedQ, entry.URL)
 		queued++
 	}
 	p.sched.mu.Unlock()

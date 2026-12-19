@@ -52,7 +52,11 @@ func normalizeProxyURL(raw string) (ParsedEndpoint, error) {
 
 	u, err := url.Parse(raw)
 	if err != nil {
-		return ParsedEndpoint{}, err
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			return ParsedEndpoint{}, fmt.Errorf("invalid proxy URL %s: %w", redactProxyURL(raw), uerr.Err)
+		}
+		return ParsedEndpoint{}, fmt.Errorf("invalid proxy URL %s", redactProxyURL(raw))
 	}
 
 	scheme := strings.ToLower(u.Scheme)
@@ -66,7 +70,7 @@ func normalizeProxyURL(raw string) (ParsedEndpoint, error) {
 
 	host := u.Hostname()
 	if host == "" {
-		return ParsedEndpoint{}, fmt.Errorf("missing host: %s", raw)
+		return ParsedEndpoint{}, fmt.Errorf("missing host: %s", redactProxyURL(raw))
 	}
 	var port int
 	if portStr := u.Port(); portStr == "" {
@@ -84,4 +88,21 @@ func normalizeProxyURL(raw string) (ParsedEndpoint, error) {
 		Host:      host,
 		Port:      port,
 	}, nil
+}
+
+// redactProxyURL strips userinfo from a proxy URL for safe use in error text.
+func redactProxyURL(raw string) string {
+	candidate := strings.TrimSpace(raw)
+	if candidate == "" {
+		return ""
+	}
+	if !strings.Contains(candidate, "://") {
+		candidate = "http://" + candidate
+	}
+	u, err := url.Parse(candidate)
+	if err != nil {
+		return "<invalid-proxy-url>"
+	}
+	u.User = nil
+	return u.String()
 }

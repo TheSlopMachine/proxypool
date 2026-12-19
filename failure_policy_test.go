@@ -149,6 +149,7 @@ func TestCandidateSoftFailureOnDegradedNetworkIsRequeued(t *testing.T) {
 	url := "http://" + listener.Addr().String()
 
 	p, _ := NewPool(NewMemoryCache())
+	p.candidateAllowed = func(string) bool { return true }
 	p.SetTimeout(TimeoutConfig{Handshake: 100 * time.Millisecond, Probe: 100 * time.Millisecond})
 	p.netHealth.snapshot.Store(&NetSnapshot{State: NetDegraded})
 	task := scheduledTask{url: url, source: "fake", lane: string(laneForeground)}

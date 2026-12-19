@@ -15,4 +15,5 @@ func (p *ProxyPool) Reset() {
 	p.sched.mu.Lock()
 	p.sched.forceForeground = false
 	p.sched.mu.Unlock()
+	p.invalidateNeed()
 }

@@ -23,17 +23,36 @@ func NewMemoryCache() CacheSource {
 	return newMemoryCache()
 }
 
+func cloneMetadata(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneProxyState(state ProxyState) ProxyState {
+	state.Metadata = cloneMetadata(state.Metadata)
+	return state
+}
+
 func (m *memoryCache) Get(url string) (ProxyState, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	state, exists := m.data[url]
-	return state, exists
+	if !exists {
+		return ProxyState{}, false
+	}
+	return cloneProxyState(state), true
 }
 
 func (m *memoryCache) Set(state ProxyState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.data[state.URL] = state
+	m.data[state.URL] = cloneProxyState(state)
 }
 
 func (m *memoryCache) All() []ProxyState {
@@ -41,7 +60,7 @@ func (m *memoryCache) All() []ProxyState {
 	defer m.mu.RUnlock()
 	list := make([]ProxyState, 0, len(m.data))
 	for _, v := range m.data {
-		list = append(list, v)
+		list = append(list, cloneProxyState(v))
 	}
 	return list
 }

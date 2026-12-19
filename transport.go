@@ -12,17 +12,21 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
+type dialControlFunc func(network, address string, c syscall.RawConn) error
+
 // parsedProxy carries the dial-relevant parts of a normalized proxy URL.
 type parsedProxy struct {
-	scheme   string
-	host     string
-	port     int
-	username string
-	password string
-	hasAuth  bool
+	canonical string
+	scheme    string
+	host      string
+	port      int
+	username  string
+	password  string
+	hasAuth   bool
 }
 
 // parseProxyURL normalizes raw and splits out scheme, address, and credentials.
@@ -35,7 +39,7 @@ func parseProxyURL(raw string) (parsedProxy, error) {
 	if err != nil {
 		return parsedProxy{}, err
 	}
-	p := parsedProxy{scheme: u.Scheme, host: ep.Host, port: ep.Port}
+	p := parsedProxy{canonical: ep.Canonical, scheme: u.Scheme, host: ep.Host, port: ep.Port}
 	if u.User != nil {
 		p.username = u.User.Username()
 		p.password, _ = u.User.Password()
@@ -60,15 +64,15 @@ func (p parsedProxy) address() string {
 // TCP then stalls forever — previously severing the host network (WireGuard
 // flap) was the only thing that unblocked parked workers.
 func TransportFor(proxyURL string, timeout time.Duration) (*http.Transport, error) {
-	return transportFor(proxyURL, timeout, true)
+	return transportFor(proxyURL, timeout, true, nil)
 }
 
 // transportForPooled builds a keep-alive-enabled HTTP transport for ProxyRouter.
 func transportForPooled(proxyURL string, timeout time.Duration) (*http.Transport, error) {
-	return transportFor(proxyURL, timeout, false)
+	return transportFor(proxyURL, timeout, false, nil)
 }
 
-func transportFor(proxyURL string, timeout time.Duration, disableKeepAlives bool) (*http.Transport, error) {
+func transportFor(proxyURL string, timeout time.Duration, disableKeepAlives bool, control dialControlFunc) (*http.Transport, error) {
 	p, err := parseProxyURL(proxyURL)
 	if err != nil {
 		return nil, err
@@ -81,22 +85,23 @@ func transportFor(proxyURL string, timeout time.Duration, disableKeepAlives bool
 		TLSHandshakeTimeout:   timeout,
 		DialContext: (&net.Dialer{
 			Timeout: timeout,
+			Control: control,
 		}).DialContext,
 	}
 	switch p.scheme {
 	// Exhaustive over the supported schemes (parseProxyURL rejects the rest,
 	// so default is unreachable defense).
 	case "http", "https":
-		parsed, err := url.Parse(proxyURL)
+		parsed, err := url.Parse(p.canonical)
 		if err != nil {
 			return nil, fmt.Errorf("invalid proxy URL: %w", err)
 		}
 		transport.Proxy = http.ProxyURL(parsed)
 	case "socks4", "socks5":
 		transport.Proxy = nil
-		transport.DialContext = p.dialContext(timeout)
+		transport.DialContext = p.dialContext(timeout, control)
 	default:
-		return nil, fmt.Errorf("unsupported proxy URL %q", proxyURL)
+		return nil, fmt.Errorf("unsupported proxy URL %q", redactProxyURL(proxyURL))
 	}
 	return transport, nil
 }
@@ -122,22 +127,29 @@ func DialThrough(ctx context.Context, proxyURL, targetAddr string, timeout time.
 	effective := effectiveTimeout(ctx, timeout)
 	switch p.scheme {
 	case "http", "https":
-		return p.dialHTTPConnect(ctx, targetAddr, effective)
+		return p.dialHTTPConnectWithControl(ctx, targetAddr, effective, nil)
 	case "socks5":
-		return p.dialSOCKS5(ctx, targetAddr, effective)
+		return p.dialSOCKS5WithControl(ctx, targetAddr, effective, nil)
 	case "socks4":
-		return p.dialSOCKS4(ctx, targetAddr, effective)
+		return p.dialSOCKS4WithControl(ctx, targetAddr, effective, nil)
 	default:
-		return nil, fmt.Errorf("unsupported proxy URL %q", proxyURL)
+		return nil, fmt.Errorf("unsupported proxy URL %q", redactProxyURL(proxyURL))
 	}
 }
 
 // dialHTTPConnect opens a CONNECT tunnel through an http or https proxy.
 func (p parsedProxy) dialHTTPConnect(ctx context.Context, targetAddr string, timeout time.Duration) (net.Conn, error) {
+	return p.dialHTTPConnectWithControl(ctx, targetAddr, timeout, nil)
+}
+
+func (p parsedProxy) dialHTTPConnectWithControl(ctx context.Context, targetAddr string, timeout time.Duration, control dialControlFunc) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dialer := &net.Dialer{Timeout: timeout}
+	if _, _, err := parseTarget(targetAddr); err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: timeout, Control: control}
 	raw, err := dialer.DialContext(ctx, "tcp", p.address())
 	if err != nil {
 		return nil, err
@@ -226,7 +238,7 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 // It honors ctx cancellation (from http.Client.Timeout) and enforces an
 // absolute conn deadline over the whole handshake so tarpits that accept TCP
 // but never answer fail within timeout instead of parking a worker forever.
-func (p parsedProxy) dialContext(timeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
+func (p parsedProxy) dialContext(timeout time.Duration, control dialControlFunc) func(context.Context, string, string) (net.Conn, error) {
 	// _ string is the network ("tcp"): required by http.Transport's
 	// DialContext signature; SOCKS always dials tcp.
 	return func(ctx context.Context, _ string, target string) (net.Conn, error) {
@@ -235,9 +247,9 @@ func (p parsedProxy) dialContext(timeout time.Duration) func(context.Context, st
 		}
 		effective := effectiveTimeout(ctx, timeout)
 		if p.scheme == "socks5" {
-			return p.dialSOCKS5(ctx, target, effective)
+			return p.dialSOCKS5WithControl(ctx, target, effective, control)
 		}
-		return p.dialSOCKS4(ctx, target, effective)
+		return p.dialSOCKS4WithControl(ctx, target, effective, control)
 	}
 }
 
@@ -264,6 +276,15 @@ func parseTarget(target string) (host string, port int, err error) {
 	if err != nil {
 		return "", 0, fmt.Errorf("invalid target %q: %w", target, err)
 	}
+	if host == "" {
+		return "", 0, fmt.Errorf("invalid target %q: empty host", target)
+	}
+	for i := range len(host) {
+		b := host[i]
+		if b <= 0x20 || b == 0x7f || b == '@' || b == '/' || b == '\\' || b == '?' || b == '#' {
+			return "", 0, fmt.Errorf("invalid target host %q", host)
+		}
+	}
 	port, err = strconv.Atoi(portStr)
 	if err != nil || port <= 0 || port > 65535 {
 		return "", 0, fmt.Errorf("invalid target port: %s", portStr)
@@ -276,12 +297,16 @@ func parseTarget(target string) (host string, port int, err error) {
 // under an absolute conn deadline derived from timeout, so half-open
 // proxies fail fast. Deadline is cleared before returning a usable conn.
 func (p parsedProxy) dialSOCKS5(ctx context.Context, target string, timeout time.Duration) (net.Conn, error) {
+	return p.dialSOCKS5WithControl(ctx, target, timeout, nil)
+}
+
+func (p parsedProxy) dialSOCKS5WithControl(ctx context.Context, target string, timeout time.Duration, control dialControlFunc) (net.Conn, error) {
 	host, port, err := parseTarget(target)
 	if err != nil {
 		return nil, err
 	}
 
-	dialer := &net.Dialer{Timeout: timeout}
+	dialer := &net.Dialer{Timeout: timeout, Control: control}
 	conn, err := dialer.DialContext(ctx, "tcp", p.address())
 	if err != nil {
 		return nil, err
@@ -399,12 +424,19 @@ func (p parsedProxy) dialSOCKS5(ctx context.Context, target string, timeout time
 // dialSOCKS4 opens target through the SOCKS4 proxy. Hostnames resolve
 // remotely (SOCKS4a framing: 0.0.0.x marker plus domain suffix).
 func (p parsedProxy) dialSOCKS4(ctx context.Context, target string, timeout time.Duration) (net.Conn, error) {
+	return p.dialSOCKS4WithControl(ctx, target, timeout, nil)
+}
+
+func (p parsedProxy) dialSOCKS4WithControl(ctx context.Context, target string, timeout time.Duration, control dialControlFunc) (net.Conn, error) {
 	host, port, err := parseTarget(target)
 	if err != nil {
 		return nil, err
 	}
+	if strings.IndexByte(p.username, 0x00) != -1 {
+		return nil, fmt.Errorf("socks4 username contains NUL byte")
+	}
 
-	dialer := &net.Dialer{Timeout: timeout}
+	dialer := &net.Dialer{Timeout: timeout, Control: control}
 	conn, err := dialer.DialContext(ctx, "tcp", p.address())
 	if err != nil {
 		return nil, err

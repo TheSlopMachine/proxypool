@@ -30,6 +30,10 @@ const badNetworkRetryDelay = 30 * time.Second
 // ctx carries the per-proxy deadline so tarpits fail fast instead of
 // parking a handshake worker indefinitely.
 func verifyHandshake(ctx context.Context, proxyURL string, timeout time.Duration) error {
+	return verifyHandshakeWithControl(ctx, proxyURL, timeout, nil)
+}
+
+func verifyHandshakeWithControl(ctx context.Context, proxyURL string, timeout time.Duration, control dialControlFunc) error {
 	p, err := parseProxyURL(proxyURL)
 	if err != nil {
 		return err
@@ -38,13 +42,13 @@ func verifyHandshake(ctx context.Context, proxyURL string, timeout time.Duration
 	// Exhaustive over the supported schemes (parseProxyURL rejects the rest,
 	// so default is unreachable defense).
 	case "http", "https":
-		return verifyHTTPHandshake(ctx, p, timeout)
+		return verifyHTTPHandshakeWithControl(ctx, p, timeout, control)
 	case "socks4", "socks5":
-		dial := p.dialSOCKS4
+		dial := p.dialSOCKS4WithControl
 		if p.scheme == "socks5" {
-			dial = p.dialSOCKS5
+			dial = p.dialSOCKS5WithControl
 		}
-		conn, err := dial(ctx, handshakeTarget, timeout)
+		conn, err := dial(ctx, handshakeTarget, timeout, control)
 		if err != nil {
 			return err
 		}
@@ -59,8 +63,8 @@ func verifyHandshake(ctx context.Context, proxyURL string, timeout time.Duration
 // plus an absolute conn deadline covering dial, write, and reply read. It
 // speaks to the proxy via dialHTTPConnect, so probing and runtime tunneling
 // share the exact same protocol implementation.
-func verifyHTTPHandshake(ctx context.Context, proxy parsedProxy, timeout time.Duration) error {
-	conn, err := proxy.dialHTTPConnect(ctx, handshakeTarget, timeout)
+func verifyHTTPHandshakeWithControl(ctx context.Context, proxy parsedProxy, timeout time.Duration, control dialControlFunc) error {
+	conn, err := proxy.dialHTTPConnectWithControl(ctx, handshakeTarget, timeout, control)
 	if err != nil {
 		return err
 	}
@@ -90,7 +94,11 @@ func is2xxResponse(b []byte) bool {
 // probeEndpoint conducts the dual-endpoint latency and location test
 // through the proxy's own transport (HTTP CONNECT or SOCKS tunnel).
 func probeEndpoint(ctx context.Context, proxyURI string, needLocation bool, timeout time.Duration) (time.Duration, string, error) {
-	transport, err := TransportFor(proxyURI, timeout)
+	return probeEndpointWithControl(ctx, proxyURI, needLocation, timeout, nil)
+}
+
+func probeEndpointWithControl(ctx context.Context, proxyURI string, needLocation bool, timeout time.Duration, control dialControlFunc) (time.Duration, string, error) {
+	transport, err := transportFor(proxyURI, timeout, true, control)
 	if err != nil {
 		return 0, "", err
 	}
@@ -99,6 +107,9 @@ func probeEndpoint(ctx context.Context, proxyURI string, needLocation bool, time
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	target := generate204URL

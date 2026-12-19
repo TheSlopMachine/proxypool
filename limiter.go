@@ -3,7 +3,6 @@ package proxypool
 import (
 	"context"
 	"sync"
-	"time"
 )
 
 // limiter is a dynamically sized semaphore. Lowering a limit does not revoke
@@ -22,24 +21,8 @@ func newLimiter(limit int) *limiter {
 }
 
 func (l *limiter) Acquire(ctx context.Context) error {
-	for {
-		l.mu.Lock()
-		for l.inflight >= l.limit {
-			if err := ctx.Err(); err != nil {
-				l.mu.Unlock()
-				return err
-			}
-			// cond.Wait has no context form; wake periodically to observe cancellation.
-			timer := time.AfterFunc(10*time.Millisecond, func() {
-				l.mu.Lock()
-				l.cond.Broadcast()
-				l.mu.Unlock()
-			})
-			l.cond.Wait()
-			if !timer.Stop() {
-				// The timer callback may already be running; no action is required.
-			}
-		}
+	l.mu.Lock()
+	if l.inflight < l.limit {
 		if err := ctx.Err(); err != nil {
 			l.mu.Unlock()
 			return err
@@ -48,6 +31,30 @@ func (l *limiter) Acquire(ctx context.Context) error {
 		l.mu.Unlock()
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		l.mu.Unlock()
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		l.mu.Lock()
+		l.cond.Broadcast()
+		l.mu.Unlock()
+	})
+	defer stop()
+	for l.inflight >= l.limit {
+		if err := ctx.Err(); err != nil {
+			l.mu.Unlock()
+			return err
+		}
+		l.cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		l.mu.Unlock()
+		return err
+	}
+	l.inflight++
+	l.mu.Unlock()
+	return nil
 }
 
 func (l *limiter) Release() {

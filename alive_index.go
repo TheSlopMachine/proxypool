@@ -8,19 +8,34 @@ import (
 	"time"
 )
 
+type deadEntry struct {
+	URL           string
+	Location      string
+	LastCheckedAt time.Time
+	ReviveAt      time.Time
+	Soft          bool
+}
+
 type aliveIndex struct {
-	mu      sync.RWMutex
-	items   map[string]ProxyInfo
-	cached  []ProxyInfo
-	dirty   bool
-	builtAt time.Time
+	mu        sync.RWMutex
+	items     map[string]ProxyInfo
+	dead      map[string]deadEntry
+	deadByLoc map[string]map[string]struct{}
+	cached    []ProxyInfo
+	dirty     bool
+	builtAt   time.Time
 	// onAlive is called without the lock held after a proxy was stored as alive
 	// or the whole index was replaced.
 	onAlive func()
 }
 
 func newAliveIndex() *aliveIndex {
-	return &aliveIndex{items: make(map[string]ProxyInfo), dirty: true}
+	return &aliveIndex{
+		items:     make(map[string]ProxyInfo),
+		dead:      make(map[string]deadEntry),
+		deadByLoc: make(map[string]map[string]struct{}),
+		dirty:     true,
+	}
 }
 
 func (i *aliveIndex) upsert(state ProxyState) {
@@ -35,51 +50,62 @@ func (i *aliveIndex) upsert(state ProxyState) {
 
 func (i *aliveIndex) upsertLocked(state ProxyState) bool {
 	info, alive := proxyInfoFromState(state), !state.IsDead && !state.Suspect
+	i.removeDeadLocked(state.URL)
 	if alive {
 		i.items[state.URL] = info
 	} else {
 		delete(i.items, state.URL)
-	}
-	if i.builtAt.IsZero() {
-		i.dirty = true
-		return alive
-	}
-	for n := range i.cached {
-		if i.cached[n].URL != state.URL {
-			continue
+		if state.IsDead {
+			i.addDeadLocked(state)
 		}
-		if !alive {
-			i.cached = append(i.cached[:n], i.cached[n+1:]...)
-		} else {
-			i.cached[n] = info
-		}
-		sort.Slice(i.cached, func(a, b int) bool { return i.cached[a].Latency < i.cached[b].Latency })
-		i.dirty = false
-		return alive
 	}
-	if alive {
-		i.cached = append(i.cached, info)
-		sort.Slice(i.cached, func(a, b int) bool { return i.cached[a].Latency < i.cached[b].Latency })
-	}
-	i.dirty = false
+	i.dirty = true
 	return alive
+}
+
+func (i *aliveIndex) addDeadLocked(state ProxyState) {
+	loc := strings.ToUpper(state.Location)
+	i.dead[state.URL] = deadEntry{
+		URL:           state.URL,
+		Location:      loc,
+		LastCheckedAt: state.LastCheckedAt,
+		ReviveAt:      state.ReviveAt,
+		Soft:          state.FailReason.Soft(),
+	}
+	if loc != "" {
+		set := i.deadByLoc[loc]
+		if set == nil {
+			set = make(map[string]struct{})
+			i.deadByLoc[loc] = set
+		}
+		set[state.URL] = struct{}{}
+	}
+}
+
+func (i *aliveIndex) removeDeadLocked(url string) {
+	entry, ok := i.dead[url]
+	if !ok {
+		return
+	}
+	delete(i.dead, url)
+	if entry.Location != "" {
+		if set := i.deadByLoc[entry.Location]; set != nil {
+			delete(set, url)
+			if len(set) == 0 {
+				delete(i.deadByLoc, entry.Location)
+			}
+		}
+	}
 }
 
 func (i *aliveIndex) delete(url string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	delete(i.items, url)
-	if i.builtAt.IsZero() {
+	if _, existed := i.items[url]; existed {
+		delete(i.items, url)
 		i.dirty = true
-		return
 	}
-	for n := range i.cached {
-		if i.cached[n].URL == url {
-			i.cached = append(i.cached[:n], i.cached[n+1:]...)
-			break
-		}
-	}
-	i.dirty = false
+	i.removeDeadLocked(url)
 }
 
 func (i *aliveIndex) replace(states []ProxyState) {
@@ -94,14 +120,51 @@ func (i *aliveIndex) replace(states []ProxyState) {
 
 func (i *aliveIndex) replaceLocked(states []ProxyState) {
 	i.items = make(map[string]ProxyInfo, len(states))
+	i.dead = make(map[string]deadEntry)
+	i.deadByLoc = make(map[string]map[string]struct{})
 	for _, state := range states {
 		if !state.IsDead && !state.Suspect {
 			i.items[state.URL] = proxyInfoFromState(state)
+		} else if state.IsDead {
+			i.addDeadLocked(state)
 		}
 	}
 	i.cached = nil
 	i.dirty = true
 	i.builtAt = time.Time{}
+}
+
+func (i *aliveIndex) count() int {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return len(i.items)
+}
+
+func (i *aliveIndex) deadInCountries(countries map[string]struct{}, now time.Time, cooldown time.Duration) []deadEntry {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	var picks []deadEntry
+	for country := range countries {
+		urls := i.deadByLoc[country]
+		for url := range urls {
+			entry, ok := i.dead[url]
+			if !ok || now.Sub(entry.LastCheckedAt) < cooldown {
+				continue
+			}
+			picks = append(picks, entry)
+		}
+	}
+	return picks
+}
+
+func (i *aliveIndex) allDead() []deadEntry {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	out := make([]deadEntry, 0, len(i.dead))
+	for _, entry := range i.dead {
+		out = append(out, entry)
+	}
+	return out
 }
 
 func (i *aliveIndex) list(filter ProxyFilter) []ProxyInfo {

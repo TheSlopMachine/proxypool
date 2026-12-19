@@ -110,7 +110,7 @@ func startMockHTTPConnectProxy(t *testing.T, expectedAuth string, statusLine str
 				}
 				defer up.Close()
 				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
-				_ = pipeConnWithReader(c, r, up)
+				_ = pipeConnWithReader(context.Background(), c, r, up)
 			}(conn)
 		}
 	}()

@@ -94,7 +94,10 @@ func (p *ProxyPool) Require(ctx context.Context, opts RequireOptions) (RequireRe
 	if err != nil {
 		return RequireResult{}, err
 	}
-	defer p.demands.release(d)
+	defer func() {
+		p.demands.release(d)
+		p.invalidateNeed()
+	}()
 	p.invalidateNeed()
 	p.signalWake()
 
