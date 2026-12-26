@@ -1,6 +1,7 @@
 package proxypool
 
 import (
+	"container/heap"
 	"math"
 	"sort"
 	"strings"
@@ -14,12 +15,53 @@ type deadEntry struct {
 	LastCheckedAt time.Time
 	ReviveAt      time.Time
 	Soft          bool
+	heapIndex     int
+}
+
+func deadEntryLess(a, b *deadEntry) bool {
+	if a.Soft != b.Soft {
+		return a.Soft
+	}
+	if a.ReviveAt.IsZero() != b.ReviveAt.IsZero() {
+		return !a.ReviveAt.IsZero()
+	}
+	if !a.ReviveAt.Equal(b.ReviveAt) {
+		return a.ReviveAt.Before(b.ReviveAt)
+	}
+	return a.URL < b.URL
+}
+
+type deadPriorityHeap []*deadEntry
+
+func (h deadPriorityHeap) Len() int { return len(h) }
+func (h deadPriorityHeap) Less(i, j int) bool {
+	return deadEntryLess(h[i], h[j])
+}
+func (h deadPriorityHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIndex = i
+	h[j].heapIndex = j
+}
+func (h *deadPriorityHeap) Push(x any) {
+	entry := x.(*deadEntry)
+	entry.heapIndex = len(*h)
+	*h = append(*h, entry)
+}
+func (h *deadPriorityHeap) Pop() any {
+	old := *h
+	n := len(old)
+	entry := old[n-1]
+	old[n-1] = nil
+	entry.heapIndex = -1
+	*h = old[:n-1]
+	return entry
 }
 
 type aliveIndex struct {
 	mu        sync.RWMutex
 	items     map[string]ProxyInfo
-	dead      map[string]deadEntry
+	dead      map[string]*deadEntry
+	deadHeap  deadPriorityHeap
 	deadByLoc map[string]map[string]struct{}
 	cached    []ProxyInfo
 	dirty     bool
@@ -32,7 +74,7 @@ type aliveIndex struct {
 func newAliveIndex() *aliveIndex {
 	return &aliveIndex{
 		items:     make(map[string]ProxyInfo),
-		dead:      make(map[string]deadEntry),
+		dead:      make(map[string]*deadEntry),
 		deadByLoc: make(map[string]map[string]struct{}),
 		dirty:     true,
 	}
@@ -50,13 +92,15 @@ func (i *aliveIndex) upsert(state ProxyState) {
 
 func (i *aliveIndex) upsertLocked(state ProxyState) bool {
 	info, alive := proxyInfoFromState(state), !state.IsDead && !state.Suspect
-	i.removeDeadLocked(state.URL)
 	if alive {
+		i.removeDeadLocked(state.URL)
 		i.items[state.URL] = info
 	} else {
 		delete(i.items, state.URL)
 		if state.IsDead {
 			i.addDeadLocked(state)
+		} else {
+			i.removeDeadLocked(state.URL)
 		}
 	}
 	i.dirty = true
@@ -65,20 +109,54 @@ func (i *aliveIndex) upsertLocked(state ProxyState) bool {
 
 func (i *aliveIndex) addDeadLocked(state ProxyState) {
 	loc := strings.ToUpper(state.Location)
-	i.dead[state.URL] = deadEntry{
+	if entry, exists := i.dead[state.URL]; exists {
+		if entry.Location != loc {
+			i.removeDeadLocLocked(entry.Location, state.URL)
+			entry.Location = loc
+			i.addDeadLocLocked(loc, state.URL)
+		}
+		entry.LastCheckedAt = state.LastCheckedAt
+		entry.ReviveAt = state.ReviveAt
+		entry.Soft = state.FailReason.Soft()
+		if entry.heapIndex >= 0 && entry.heapIndex < len(i.deadHeap) {
+			heap.Fix(&i.deadHeap, entry.heapIndex)
+		}
+		return
+	}
+	entry := &deadEntry{
 		URL:           state.URL,
 		Location:      loc,
 		LastCheckedAt: state.LastCheckedAt,
 		ReviveAt:      state.ReviveAt,
 		Soft:          state.FailReason.Soft(),
+		heapIndex:     -1,
 	}
-	if loc != "" {
-		set := i.deadByLoc[loc]
-		if set == nil {
-			set = make(map[string]struct{})
-			i.deadByLoc[loc] = set
+	i.dead[state.URL] = entry
+	i.addDeadLocLocked(loc, state.URL)
+	heap.Push(&i.deadHeap, entry)
+}
+
+func (i *aliveIndex) addDeadLocLocked(location, url string) {
+	if location == "" {
+		return
+	}
+	set := i.deadByLoc[location]
+	if set == nil {
+		set = make(map[string]struct{})
+		i.deadByLoc[location] = set
+	}
+	set[url] = struct{}{}
+}
+
+func (i *aliveIndex) removeDeadLocLocked(location, url string) {
+	if location == "" {
+		return
+	}
+	if set := i.deadByLoc[location]; set != nil {
+		delete(set, url)
+		if len(set) == 0 {
+			delete(i.deadByLoc, location)
 		}
-		set[state.URL] = struct{}{}
 	}
 }
 
@@ -88,14 +166,10 @@ func (i *aliveIndex) removeDeadLocked(url string) {
 		return
 	}
 	delete(i.dead, url)
-	if entry.Location != "" {
-		if set := i.deadByLoc[entry.Location]; set != nil {
-			delete(set, url)
-			if len(set) == 0 {
-				delete(i.deadByLoc, entry.Location)
-			}
-		}
+	if entry.heapIndex >= 0 && entry.heapIndex < len(i.deadHeap) {
+		heap.Remove(&i.deadHeap, entry.heapIndex)
 	}
+	i.removeDeadLocLocked(entry.Location, url)
 }
 
 func (i *aliveIndex) delete(url string) {
@@ -120,15 +194,39 @@ func (i *aliveIndex) replace(states []ProxyState) {
 
 func (i *aliveIndex) replaceLocked(states []ProxyState) {
 	i.items = make(map[string]ProxyInfo, len(states))
-	i.dead = make(map[string]deadEntry)
+	i.dead = make(map[string]*deadEntry)
+	i.deadHeap = nil
 	i.deadByLoc = make(map[string]map[string]struct{})
 	for _, state := range states {
 		if !state.IsDead && !state.Suspect {
 			i.items[state.URL] = proxyInfoFromState(state)
 		} else if state.IsDead {
-			i.addDeadLocked(state)
+			loc := strings.ToUpper(state.Location)
+			if existing, ok := i.dead[state.URL]; ok {
+				if existing.Location != loc {
+					i.removeDeadLocLocked(existing.Location, state.URL)
+					existing.Location = loc
+					i.addDeadLocLocked(loc, state.URL)
+				}
+				existing.LastCheckedAt = state.LastCheckedAt
+				existing.ReviveAt = state.ReviveAt
+				existing.Soft = state.FailReason.Soft()
+				continue
+			}
+			entry := &deadEntry{
+				URL:           state.URL,
+				Location:      loc,
+				LastCheckedAt: state.LastCheckedAt,
+				ReviveAt:      state.ReviveAt,
+				Soft:          state.FailReason.Soft(),
+				heapIndex:     len(i.deadHeap),
+			}
+			i.dead[state.URL] = entry
+			i.deadHeap = append(i.deadHeap, entry)
+			i.addDeadLocLocked(loc, state.URL)
 		}
 	}
+	heap.Init(&i.deadHeap)
 	i.cached = nil
 	i.dirty = true
 	i.builtAt = time.Time{}
@@ -151,20 +249,78 @@ func (i *aliveIndex) deadInCountries(countries map[string]struct{}, now time.Tim
 			if !ok || now.Sub(entry.LastCheckedAt) < cooldown {
 				continue
 			}
-			picks = append(picks, entry)
+			picks = append(picks, *entry)
 		}
 	}
 	return picks
 }
 
-func (i *aliveIndex) allDead() []deadEntry {
+// nextDead returns the highest-priority dead proxy not rejected by skip using
+// a best-first traversal of deadHeap, visiting only skipped prefixes instead of
+// copying or sorting all dead entries.
+func (i *aliveIndex) nextDead(skip func(string) bool) (deadEntry, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	out := make([]deadEntry, 0, len(i.dead))
-	for _, entry := range i.dead {
-		out = append(out, entry)
+	if len(i.deadHeap) == 0 {
+		return deadEntry{}, false
 	}
-	return out
+	if skip == nil || !skip(i.deadHeap[0].URL) {
+		return *i.deadHeap[0], true
+	}
+	frontier := make([]int, 0, 16)
+	pushFrontier := func(position int) {
+		frontier = append(frontier, position)
+		for child := len(frontier) - 1; child > 0; {
+			parent := (child - 1) / 2
+			if !deadEntryLess(i.deadHeap[frontier[child]], i.deadHeap[frontier[parent]]) {
+				break
+			}
+			frontier[parent], frontier[child] = frontier[child], frontier[parent]
+			child = parent
+		}
+	}
+	popFrontier := func() int {
+		top := frontier[0]
+		last := len(frontier) - 1
+		frontier[0] = frontier[last]
+		frontier = frontier[:last]
+		for parent := 0; ; {
+			left := 2*parent + 1
+			if left >= len(frontier) {
+				break
+			}
+			smallest := left
+			if right := left + 1; right < len(frontier) && deadEntryLess(i.deadHeap[frontier[right]], i.deadHeap[frontier[left]]) {
+				smallest = right
+			}
+			if !deadEntryLess(i.deadHeap[frontier[smallest]], i.deadHeap[frontier[parent]]) {
+				break
+			}
+			frontier[parent], frontier[smallest] = frontier[smallest], frontier[parent]
+			parent = smallest
+		}
+		return top
+	}
+	if len(i.deadHeap) > 1 {
+		pushFrontier(1)
+	}
+	if len(i.deadHeap) > 2 {
+		pushFrontier(2)
+	}
+	for len(frontier) > 0 {
+		position := popFrontier()
+		entry := i.deadHeap[position]
+		if !skip(entry.URL) {
+			return *entry, true
+		}
+		if left := 2*position + 1; left < len(i.deadHeap) {
+			pushFrontier(left)
+		}
+		if right := 2*position + 2; right < len(i.deadHeap) {
+			pushFrontier(right)
+		}
+	}
+	return deadEntry{}, false
 }
 
 func (i *aliveIndex) list(filter ProxyFilter) []ProxyInfo {

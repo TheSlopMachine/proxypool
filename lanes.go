@@ -2,7 +2,6 @@ package proxypool
 
 import (
 	"context"
-	"sort"
 	"time"
 )
 
@@ -247,10 +246,6 @@ func (p *ProxyPool) nextLaneTask(name lane, now time.Time) (scheduledTask, bool)
 	caps := laneCapsFor(mode, starved, need.Hot, p.limiter.Limit(), p.replenishBoost(need, mode))
 	cache := p.cacheSnapshot()
 	cfg := p.configSnapshot()
-	var deadCandidates []deadEntry
-	if name == laneRevival && starved {
-		deadCandidates = p.index.allDead()
-	}
 	p.sched.mu.Lock()
 	defer p.sched.mu.Unlock()
 	if p.sched.laneInflight[string(name)] >= caps[name] && !p.canBorrowLocked(name, now, caps[name]) {
@@ -310,7 +305,7 @@ func (p *ProxyPool) nextLaneTask(name lane, now time.Time) (scheduledTask, bool)
 			return scheduledTask{url: url, lane: string(name), forced: true}, true
 		}
 		if starved {
-			return p.nextStarvedRevivalLocked(name, now, deadCandidates)
+			return p.nextStarvedRevivalLocked(name)
 		}
 		for p.sched.reviveHeap.Len() > 0 {
 			item := p.sched.reviveHeap[0]
@@ -334,26 +329,28 @@ func (p *ProxyPool) nextLaneTask(name lane, now time.Time) (scheduledTask, bool)
 }
 
 func (p *ProxyPool) canBorrowLocked(name lane, now time.Time, cap int) bool {
-	if p.limiter.Inflight() >= p.limiter.Limit() || cap == 0 && p.laneQueuedLocked(name, now) == 0 {
+	if p.limiter.Inflight() >= p.limiter.Limit() || (cap == 0 && !p.laneHasDueLocked(name, now)) {
 		return false
-	}
-	for other, count := range p.sched.laneInflight {
-		if lane(other) == name || count == 0 {
-			continue
-		}
-		if p.laneQueuedLocked(lane(other), now) > 0 {
-			return false
-		}
 	}
 	for _, other := range []lane{laneForeground, laneBackground, laneLiveness, laneRevival} {
 		if other == name {
 			continue
 		}
-		if p.laneQueuedLocked(other, now) > 0 {
+		if p.laneHasDueLocked(other, now) {
 			return false
 		}
 	}
 	return true
+}
+
+func (p *ProxyPool) laneHasDueLocked(name lane, now time.Time) bool {
+	if name == laneForeground || name == laneBackground {
+		return len(p.sched.queued) > 0
+	}
+	if name == laneLiveness {
+		return len(p.sched.liveHeap) > 0 && !p.sched.liveHeap[0].DueAt.After(now)
+	}
+	return len(p.sched.forcedQ) > 0 || (len(p.sched.reviveHeap) > 0 && !p.sched.reviveHeap[0].DueAt.After(now))
 }
 
 func (p *ProxyPool) laneQueuedLocked(name lane, now time.Time) int {
@@ -378,30 +375,17 @@ func (p *ProxyPool) laneQueuedLocked(name lane, now time.Time) int {
 	return count
 }
 
-func (p *ProxyPool) nextStarvedRevivalLocked(name lane, now time.Time, entries []deadEntry) (scheduledTask, bool) {
+func (p *ProxyPool) nextStarvedRevivalLocked(name lane) (scheduledTask, bool) {
 	if name != laneRevival {
 		return scheduledTask{}, false
 	}
-	candidates := make([]deadEntry, 0, len(entries))
-	for _, entry := range entries {
-		if _, ok := p.sched.inflight[entry.URL]; !ok {
-			candidates = append(candidates, entry)
-		}
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		si, sj := candidates[i], candidates[j]
-		if si.Soft != sj.Soft {
-			return si.Soft
-		}
-		if si.ReviveAt.IsZero() != sj.ReviveAt.IsZero() {
-			return !si.ReviveAt.IsZero()
-		}
-		return si.ReviveAt.Before(sj.ReviveAt)
+	entry, ok := p.index.nextDead(func(url string) bool {
+		_, busy := p.sched.inflight[url]
+		return busy
 	})
-	if len(candidates) == 0 {
+	if !ok {
 		return scheduledTask{}, false
 	}
-	entry := candidates[0]
 	p.sched.inflight[entry.URL] = struct{}{}
 	p.sched.laneInflight[string(laneRevival)]++
 	return scheduledTask{url: entry.URL, lane: string(laneRevival)}, true
