@@ -71,6 +71,9 @@ type scheduler struct {
 
 // NewPool initializes a pool with the given storage backend and no-op
 // reporting. The cache argument is required; a nil cache returns an error.
+// The pool owns cache after this call. Later Delete or Clear on the original
+// handle skips the alive index and is unsupported; use ProxyPool.Delete and
+// ProxyPool.Clear instead.
 func NewPool(cache CacheSource) (*ProxyPool, error) {
 	if cache == nil {
 		return nil, errors.New("proxypool: nil CacheSource")
@@ -113,14 +116,79 @@ func (p *ProxyPool) reportEvent(event PoolEvent) {
 	reporter.ReportEvent(event)
 }
 
-// RegisterProxySource adds an upstream proxy feed provider.
+// RegisterProxySource adds an upstream proxy feed provider. A source whose
+// Name() is already registered is ignored.
 func (p *ProxyPool) RegisterProxySource(source ProxySource) {
 	if source == nil {
 		return
 	}
+	name := source.Name()
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, existing := range p.sources {
+		if existing.Name() == name {
+			return
+		}
+	}
 	p.sources = append(p.sources, source)
-	p.mu.Unlock()
+}
+
+// UnregisterProxySource removes the feed registered under name. Call it
+// before registering a replacement feed with the same name.
+func (p *ProxyPool) UnregisterProxySource(name string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	kept := p.sources[:0]
+	for _, source := range p.sources {
+		if source.Name() == name {
+			continue
+		}
+		kept = append(kept, source)
+	}
+	for i := len(kept); i < len(p.sources); i++ {
+		p.sources[i] = nil
+	}
+	if len(kept) == 0 {
+		p.sources = p.sources[:0]
+		return
+	}
+	p.sources = kept
+}
+
+// Delete removes one proxy from the owned cache and the alive index.
+func (p *ProxyPool) Delete(url string) {
+	if url == "" {
+		return
+	}
+	p.mu.RLock()
+	cache := p.cache
+	p.mu.RUnlock()
+	if cache == nil {
+		return
+	}
+	cache.Delete(url)
+	p.sched.mu.Lock()
+	heapRemoveUnique(&p.sched.liveHeap, p.sched.liveItems, url)
+	heapRemoveUnique(&p.sched.reviveHeap, p.sched.reviveItems, url)
+	p.sched.mu.Unlock()
+}
+
+// Clear empties the owned cache through the index wrapper and drops derived
+// scheduler state. Reset remains the full drop of in-memory structures after
+// an external cache clear.
+func (p *ProxyPool) Clear() {
+	p.mu.RLock()
+	cache := p.cache
+	cfg := p.config.Resolve()
+	p.mu.RUnlock()
+	if cache != nil {
+		cache.Clear()
+	}
+	p.sched.rebuildHeaps(nil, cfg, time.Now().UTC())
+	p.sched.mu.Lock()
+	p.sched.forceForeground = false
+	p.sched.mu.Unlock()
+	p.invalidateNeed()
 }
 
 // RegisterReporter registers a structured telemetry handler.
@@ -791,7 +859,8 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 		return
 	}
 
-	newCount, knownCount, rejectedCount, total := 0, 0, 0, 0
+	newCount, knownCount, rejectedCount, droppedCount, total := 0, 0, 0, 0, 0
+	netDown := p.NetHealth().State == NetDown
 	for _, src := range sources {
 		var items []TaggedURL
 		if tagged, ok := src.(TaggedSource); ok {
@@ -837,13 +906,22 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 			_, alreadyQueued := p.sched.queued[ep.Canonical]
 			_, alreadyInflight := p.sched.inflight[ep.Canonical]
 			if !alreadyQueued && !alreadyInflight {
-				candidate := queuedCandidate{URL: ep.Canonical, Source: sourceName, Country: normalizeCountryHint(item.Country)}
-				p.sched.candQ = append(p.sched.candQ, candidate)
-				if candidate.Country != "" {
-					p.sched.hinted[candidate.Country] = append(p.sched.hinted[candidate.Country], candidate)
+				switch {
+				case netDown:
+					// Lanes pause while the network is down, so new URLs would
+					// sit in the queue and grow without bound.
+					droppedCount++
+				case len(p.sched.queued) >= cfg.MaxCandidates:
+					droppedCount++
+				default:
+					candidate := queuedCandidate{URL: ep.Canonical, Source: sourceName, Country: normalizeCountryHint(item.Country)}
+					p.sched.candQ = append(p.sched.candQ, candidate)
+					if candidate.Country != "" {
+						p.sched.hinted[candidate.Country] = append(p.sched.hinted[candidate.Country], candidate)
+					}
+					p.sched.queued[ep.Canonical] = struct{}{}
+					newCount++
 				}
-				p.sched.queued[ep.Canonical] = struct{}{}
-				newCount++
 			}
 			p.sched.mu.Unlock()
 		}
@@ -852,8 +930,9 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 	// GC is restricted to persisted banned proxies that stopped appearing in sources.
 	// Non-public hosts persisted before the ingest filter existed leave too.
 	_, isIndexed := cache.(*indexedCacheSource)
+	beforeGC := cache.All()
 	var removed []string
-	for _, state := range cache.All() {
+	for _, state := range beforeGC {
 		if endpoint, err := normalizeProxyURL(state.URL); err == nil && !p.candidateAllowed(endpoint.Host) {
 			cache.Delete(state.URL)
 			if !isIndexed {
@@ -883,14 +962,18 @@ func (p *ProxyPool) ingestOnce(now time.Time) {
 	p.sched.lastIngestAt = now
 	p.sched.pruneHintedLocked()
 	p.sched.mu.Unlock()
+	if mapsNeedRebuild(len(beforeGC), len(beforeGC)-len(removed)) {
+		p.rebuildAfterMassDelete(cache.All())
+	}
 	p.refreshStarvedState()
 	reporter.ReportEvent(PoolEvent{
 		Time: now,
 		Kind: "ingest_done",
 		Fields: map[string]string{
-			"new":   strconv.Itoa(newCount),
-			"known": strconv.Itoa(knownCount),
-			"total": strconv.Itoa(total),
+			"new":     strconv.Itoa(newCount),
+			"known":   strconv.Itoa(knownCount),
+			"total":   strconv.Itoa(total),
+			"dropped": strconv.Itoa(droppedCount),
 		},
 	})
 	p.signalWake()
@@ -1177,7 +1260,9 @@ func (p *ProxyPool) GetMetadata(url string) map[string]string {
 	return out
 }
 
-// ListProxies reads only the in-memory alive index.
+// ListProxies returns alive proxies from the in-memory index. If the index
+// count disagrees with the cache, the index is rebuilt from the cache first.
 func (p *ProxyPool) ListProxies(filter ProxyFilter) []ProxyInfo {
+	p.resyncIndexFromCache()
 	return p.index.list(filter)
 }

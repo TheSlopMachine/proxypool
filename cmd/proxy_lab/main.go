@@ -336,6 +336,30 @@ type LabReporter struct {
 	writeErrs    int
 }
 
+// RetainLive drops names for URLs that left the lab's live set. Names stay
+// stable for URLs still present.
+func (r *LabReporter) RetainLive(urls []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	keep := make(map[string]struct{}, len(urls))
+	for _, url := range urls {
+		keep[url] = struct{}{}
+	}
+	previous := len(r.nameMap)
+	for url := range r.nameMap {
+		if _, ok := keep[url]; !ok {
+			delete(r.nameMap, url)
+		}
+	}
+	if previous > 0 && len(r.nameMap)*2 < previous {
+		next := make(map[string]string, len(r.nameMap))
+		for url, name := range r.nameMap {
+			next[url] = name
+		}
+		r.nameMap = next
+	}
+}
+
 func NewLabReporter(file *os.File, sources ...labSource) *LabReporter {
 	return &LabReporter{
 		tableFile: file,
@@ -435,6 +459,15 @@ func joinStatuses(statuses []int) string {
 }
 
 // generateName assigns 3-letter alphabetical names: 0->AAA, 1->AAB, ..., 17575->ZZZ
+func liveProxyURLs(pool *proxypool.ProxyPool) []string {
+	listed := pool.ListProxies(proxypool.ProxyFilter{})
+	urls := make([]string, len(listed))
+	for i, info := range listed {
+		urls[i] = info.URL
+	}
+	return urls
+}
+
 func generateName(idx int) string {
 	if idx < 26*26*26 {
 		c1 := byte('A' + (idx/(26*26))%26)
@@ -533,6 +566,7 @@ func main() {
 	sampleCount++
 	pool.Refresh()
 	reporter.ReportStats(pool.Snapshot())
+	reporter.RetainLive(liveProxyURLs(pool))
 
 	for {
 		if *samplesFlag > 0 && sampleCount >= *samplesFlag {
@@ -548,6 +582,7 @@ func main() {
 			sampleCount++
 			pool.Refresh()
 			reporter.ReportStats(pool.Snapshot())
+			reporter.RetainLive(liveProxyURLs(pool))
 		}
 	}
 }

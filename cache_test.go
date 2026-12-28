@@ -1,6 +1,7 @@
 package proxypool
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -17,6 +18,23 @@ func TestMemoryCacheClear(t *testing.T) {
 	}
 	if _, ok := c.Get("http://1.2.3.4:8080"); ok {
 		t.Fatal("cleared entry must miss")
+	}
+}
+
+func TestMemoryCacheClearEmptiesAfterMassDelete(t *testing.T) {
+	c := newMemoryCache()
+	for i := range 64 {
+		c.Set(ProxyState{URL: fmt.Sprintf("http://203.0.113.%d:8080", i+1)})
+	}
+	for i := range 64 {
+		c.Delete(fmt.Sprintf("http://203.0.113.%d:8080", i+1))
+	}
+	if len(c.All()) != 0 {
+		t.Fatal("deletes must empty the cache")
+	}
+	c.Clear()
+	if len(c.All()) != 0 {
+		t.Fatal("clear must leave the cache empty")
 	}
 }
 

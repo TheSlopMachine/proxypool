@@ -71,8 +71,23 @@ func (m *memoryCache) Delete(url string) {
 	delete(m.data, url)
 }
 
+// Clear drops every stored state and replaces the backing map. Delete only
+// removes one key, so the map keeps the buckets it grew to; Clear is what
+// returns that capacity.
 func (m *memoryCache) Clear() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.data = make(map[string]ProxyState)
+}
+
+// compact rebuilds the backing map when a mass delete left far fewer entries
+// than the map grew to hold. Clear remains the full drop.
+func (m *memoryCache) compact() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := make(map[string]ProxyState, len(m.data))
+	for url, state := range m.data {
+		next[url] = state
+	}
+	m.data = next
 }

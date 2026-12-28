@@ -238,6 +238,12 @@ func (i *aliveIndex) count() int {
 	return len(i.items)
 }
 
+func (i *aliveIndex) deadCount() int {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return len(i.dead)
+}
+
 func (i *aliveIndex) deadInCountries(countries map[string]struct{}, now time.Time, cooldown time.Duration) []deadEntry {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
@@ -350,9 +356,28 @@ func (i *aliveIndex) ensureCachedLocked() {
 	if !i.dirty {
 		return
 	}
-	i.cached = i.cached[:0]
+	count := len(i.items)
+	if count == 0 {
+		// Drop the backing array so deleted proxy strings can be collected.
+		i.cached = nil
+		i.builtAt = time.Now()
+		i.dirty = false
+		return
+	}
+	if cap(i.cached) > 0 && count*2 < cap(i.cached) {
+		// Reusing a peak-sized array would keep removed ProxyInfo values alive.
+		i.cached = make([]ProxyInfo, 0, count)
+	} else {
+		if cap(i.cached) > 0 {
+			clear(i.cached[:cap(i.cached)])
+		}
+		i.cached = i.cached[:0]
+	}
 	for _, info := range i.items {
 		i.cached = append(i.cached, info)
+	}
+	if cap(i.cached) > len(i.cached) {
+		clear(i.cached[len(i.cached):cap(i.cached)])
 	}
 	sort.Slice(i.cached, func(a, b int) bool {
 		return i.cached[a].Latency < i.cached[b].Latency

@@ -27,6 +27,8 @@ type Config struct {
 	CountryTarget int
 	// ReplenishTTL is how long a country target is maintained after the last Require call for it.
 	ReplenishTTL time.Duration
+	// MaxCandidates caps how many unchecked URLs the candidate queue may hold.
+	MaxCandidates int
 }
 
 // DefaultConfig returns the scheduler defaults defined by the rollout plan.
@@ -50,6 +52,7 @@ func DefaultConfig() Config {
 		MaxDemands:       32,
 		CountryTarget:    10,
 		ReplenishTTL:     30 * time.Minute,
+		MaxCandidates:    10000,
 	}
 }
 
@@ -109,6 +112,9 @@ func (c Config) Resolve() Config {
 	}
 	if c.ReplenishTTL <= 0 {
 		c.ReplenishTTL = def.ReplenishTTL
+	}
+	if c.MaxCandidates <= 0 {
+		c.MaxCandidates = def.MaxCandidates
 	}
 	if c.ReplenishTTL < c.DemandTTL {
 		c.ReplenishTTL = c.DemandTTL

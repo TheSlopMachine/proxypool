@@ -409,7 +409,6 @@ func TestRefreshTerminatesOnBadNetworkSoftCandidateFail(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.candidateAllowed = func(string) bool { return true }
-	p.netHealth.snapshot.Store(&NetSnapshot{State: NetDown, UpdatedAt: time.Now().UTC()})
 	p.SetTimeout(TimeoutConfig{Handshake: 50 * time.Millisecond, Probe: 50 * time.Millisecond})
 	p.SetLimits(1, 1, 1)
 
@@ -434,6 +433,10 @@ func TestRefreshTerminatesOnBadNetworkSoftCandidateFail(t *testing.T) {
 
 	proxyURL := "http://" + ln.Addr().String()
 	p.RegisterProxySource(tcpProxySource{url: proxyURL})
+	// Queue the candidate while the network is up; ingest skips new URLs
+	// while NetHealth is down.
+	p.ingestOnce(time.Now().UTC())
+	p.netHealth.snapshot.Store(&NetSnapshot{State: NetDown, UpdatedAt: time.Now().UTC()})
 
 	done := make(chan struct{})
 	go func() {

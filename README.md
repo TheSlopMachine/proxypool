@@ -147,6 +147,8 @@ type CacheSource interface {
 ```
 
 * **Storage:** `NewPool(cache)` takes the storage backend as a constructor argument and returns an error on a nil cache. `NewMemoryCache()` supplies the default concurrent-safe in-memory backend.
+* **Ownership:** The pool owns the cache after `NewPool`. Later `Delete` or `Clear` on the original handle skips the alive index and is unsupported. Use `ProxyPool.Delete` and `ProxyPool.Clear`.
+* **Memory cache capacity:** `Delete` on the memory cache leaves map buckets. `Clear` replaces the map and is what returns that capacity. `Reset` drops derived pool state and does not touch the cache.
 * **Custom backends:** Pass any `CacheSource` (e.g., Redis, SQLite, PostgreSQL) directly to `NewPool`; the pool wraps it without runtime migration between backends.
 
 ---

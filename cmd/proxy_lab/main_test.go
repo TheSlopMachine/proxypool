@@ -41,3 +41,27 @@ func TestCSVRowMatchesHeader(t *testing.T) {
 		t.Fatalf("row has %d pipes, want header's %d (3 sources): %q", got, headerPipes, row)
 	}
 }
+
+func TestNameMapDropsURLsThatLeftLiveSet(t *testing.T) {
+	reporter := NewLabReporter(nil)
+	reporter.ReportProxy(proxypool.ProxyReport{URL: "http://203.0.113.1:8080"})
+	reporter.ReportProxy(proxypool.ProxyReport{URL: "http://203.0.113.2:8080"})
+	first := reporter.nameMap["http://203.0.113.1:8080"]
+	second := reporter.nameMap["http://203.0.113.2:8080"]
+	if first == "" || second == "" || first == second {
+		t.Fatalf("expected distinct names, got %q and %q", first, second)
+	}
+
+	reporter.RetainLive([]string{"http://203.0.113.2:8080"})
+	if _, ok := reporter.nameMap["http://203.0.113.1:8080"]; ok {
+		t.Fatal("name for a URL that left the live set must be dropped")
+	}
+	if got := reporter.nameMap["http://203.0.113.2:8080"]; got != second {
+		t.Fatalf("name for a URL still present changed: got %q, want %q", got, second)
+	}
+
+	reporter.ReportProxy(proxypool.ProxyReport{URL: "http://203.0.113.2:8080"})
+	if got := reporter.nameMap["http://203.0.113.2:8080"]; got != second {
+		t.Fatalf("stable name was reassigned: got %q, want %q", got, second)
+	}
+}
